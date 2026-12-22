@@ -19,14 +19,16 @@ texts are in the [`LICENSES/`](LICENSES) directory.
   original SVGs, included in this repository at
   [`Assets/AnalysisBoardPieces/source/`](Assets/AnalysisBoardPieces/source).
 
-### Stockfish 17.1 (chess engine)
+### Stockfish 19 (chess engine)
 
-- File: `engines/stockfish-windows-x86-64-avx2.exe` — included in the **Windows
+- File: `engines/stockfish-windows-x86-64-universal.exe` — included in the **Windows
   download only**; not in this source repository.
 - Copyright: © the Stockfish developers (see the project's AUTHORS file).
 - License: **GNU General Public License, version 3 or later (GPL-3.0-or-later)** — see [`LICENSES/GPL-3.0.txt`](LICENSES/GPL-3.0.txt).
 - **Complete corresponding source** for this version is available at
-  <https://github.com/official-stockfish/Stockfish> (release tag `sf_17.1`).
+  <https://github.com/official-stockfish/Stockfish/tree/sf_19> (tag `sf_19`).
+  The Windows package includes upstream source, scripts, AUTHORS and Copying.txt
+  in `Stockfish-source/` alongside the original, unmodified executable in `engines/`.
   **Written offer:** for at least three (3) years from the date you received
   this distribution, the identical complete corresponding source is available
   on request and at the URL above.

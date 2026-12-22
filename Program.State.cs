@@ -1437,7 +1437,7 @@ partial class Program
             Log($"[WARNING] Failed to load saved engine selection: {ex.Message}");
         }
 
-        var stockfishPath = Path.Combine(enginesDir, "stockfish-windows-x86-64-avx2.exe");
+        var stockfishPath = Path.Combine(enginesDir, "stockfish-windows-x86-64-universal.exe");
         if (!File.Exists(stockfishPath) && Directory.Exists(enginesDir))
         {
             var stockfishFiles = Directory.GetFiles(enginesDir, "stockfish*.exe");

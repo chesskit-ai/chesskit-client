@@ -72,7 +72,7 @@ instead of sharing account information in GitHub issues.
 - **Remappable global hotkeys** for everything.
 
 ### ♟️ Engines, your way
-- Use the **hosted engine** or drop in **any local UCI engine** — **Stockfish ships in the box**.
+- Use the **hosted engine** or drop in **any local UCI engine** — **Stockfish 19 ships in the Windows package**.
 - Configurable **depth up to 32 (or infinite)**, **up to 6 lines** (MultiPV), plus threads and hash.
 - **Strength limiting** (UCI_Elo / Skill) and **human-like play profiles** for realistic sparring.
 - Embedded **opening book**.
