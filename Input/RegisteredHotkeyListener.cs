@@ -16,7 +16,7 @@ namespace ChessKit
             CreateHandle(new CreateParams());
         }
 
-        public void UpdateBindings(HotkeyBindings bindings)
+        public void UpdateBindings(HotkeyBindings bindings, bool autoMoveKeyEnabled = false)
         {
             if (_disposed)
                 return;
@@ -32,15 +32,24 @@ namespace ChessKit
             RegisterBinding(4, bindings.CopyFen);
             RegisterBinding(5, bindings.ToggleEngineLines);
             RegisterBinding(6, bindings.ToggleEvalBar);
+            // Ordinary keys must never be claimed system-wide: the hook only
+            // consumes them while Semi Auto is armed and its board has focus.
+            if (autoMoveKeyEnabled && HotkeyBindings.IsValidFunctionKey(bindings.PlayAutoMove))
+                RegisterBinding(7, bindings.PlayAutoMove, noRepeat: true);
         }
 
-        private void RegisterBinding(int slot, Keys key)
+        internal void SuspendBindings()
+        {
+            if (!_disposed) UnregisterAll();
+        }
+
+        private void RegisterBinding(int slot, Keys key, bool noRepeat = false)
         {
             if (key == Keys.None)
                 return;
 
             int id = BaseHotkeyId + slot;
-            if (RegisterHotKey(Handle, id, 0, (uint)key))
+            if (RegisterHotKey(Handle, id, noRepeat ? 0x4000u : 0, (uint)key))
             {
                 _registered[id] = key;
                 DebugRuntime.WriteLine($"[INFO] Registered system hotkey fallback: {key}");
@@ -55,6 +64,8 @@ namespace ChessKit
         {
             if (m.Msg == WM_HOTKEY && _registered.TryGetValue(m.WParam.ToInt32(), out Keys key))
             {
+                if (m.WParam.ToInt32() == BaseHotkeyId + 7 &&
+                    unchecked((uint)(Environment.TickCount - GetMessageTime())) >= 250) return;
                 try
                 {
                     KeyPressed?.Invoke(key);
@@ -97,5 +108,8 @@ namespace ChessKit
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll")]
+        private static extern int GetMessageTime();
     }
 }

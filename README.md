@@ -45,6 +45,22 @@ Typical end-to-end latency from a detected move to arrows on screen is **well un
 
 ## Features
 
+### Source preview: move controls
+
+The source branch includes changes not yet in the 1.1.5 download. The toolbar
+switches between arrows, corner markers and no move overlay. Auto Move starts
+off. Only enable it for your own practice boards or environments where you have
+permission to use automated moves. Do not use it against other players.
+
+- **Full Auto** follows the bottom side of the board.
+- **Semi Auto** uses your chosen key for the side to move.
+- Press **Esc** to stop. Settings and input capture pause move submission.
+
+Run the deterministic checks without sending mouse input:
+`dotnet run --project tests/AutoMoveSmokeTest -c Release`.
+For private billing and license questions, use [ChessKit support](https://chesskit.ai/support)
+instead of sharing account information in GitHub issues.
+
 ### 🎯 Live screen-vision overlay
 - Recognizes a board in **any on-screen window** — no extension, no integration, nothing installed into the host app.
 - A **click-through, always-on-top overlay**: strength-ordered best-move arrows and a flip-aware evaluation bar painted on the real board.

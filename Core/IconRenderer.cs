@@ -45,6 +45,15 @@ namespace ChessKit
             public static readonly string[] ChevronUp = {
                 "m18 15-6-6-6 6"
             };
+            public static readonly string[] ChevronDown = { "m6 9 6 6 6-6" };
+
+            // keyboard (Lucide)
+            public static readonly string[] Keyboard = {
+                "M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z",
+                "M6 8h.01", "M10 8h.01", "M14 8h.01", "M18 8h.01",
+                "M6 12h.01", "M10 12h.01", "M14 12h.01", "M18 12h.01",
+                "M8 16h8"
+            };
 
             // flip-vertical-2 (flip board) — was used; replaced by ArrowUpDown
             // because the user wants simpler vertical arrows.
@@ -66,7 +75,24 @@ namespace ChessKit
                 "M7 4v16"
             };
 
-            // cpu (engine selector — distinct from generic settings gear)
+            // arrow-up-right (move arrows)
+            public static readonly string[] ArrowUpRight = {
+                "M7 7h10v10",
+                "M7 17 17 7"
+            };
+
+            // square-dot (move pixels)
+            public static readonly string[] SquareDot = {
+                "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
+                "M13 12a1 1 0 1 0-2 0 1 1 0 0 0 2 0z"
+            };
+
+            // mouse-pointer-2 (automatic move input)
+            public static readonly string[] MousePointer = {
+                "M4.037 4.688a0.495 0.495 0 0 1 0.651 -0.651l16 6.5a0.5 0.5 0 0 1 -0.063 0.947l-6.124 1.58a2 2 0 0 0 -1.438 1.435l-1.579 6.126a0.5 0.5 0 0 1 -0.947 0.063z"
+            };
+
+            // cpu (engine selector)
             public static readonly string[] Cpu = {
                 "M12 20v2",
                 "M12 2v2",

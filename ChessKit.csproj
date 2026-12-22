@@ -53,6 +53,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Remove="tests\**\*.cs" />
+    <InternalsVisibleTo Include="AutoMoveSmokeTest" />
     <EmbeddedResource Include="Assets\lichess_openings\*.tsv" />
     <EmbeddedResource Include="Assets\AnalysisBoardPieces\*.png" />
     <EmbeddedResource Include="Assets\Brand\chess-kit-icon.ico" />

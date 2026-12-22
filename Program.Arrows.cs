@@ -891,6 +891,15 @@ partial class Program
 
     private static bool TryApplyOptimisticChangedSquaresFen(BoardVisionDetector.BoardDiffInfo boardDiff, Mat boardView)
     {
+        // Selection/capture halos can change exactly the same two squares as a
+        // legal move. During automated input, only piece recognition may advance
+        // the FEN, including while waiting to learn whether the platform accepted
+        // both clicks. Ordinary manual-play diff inference remains unchanged.
+        var autoMove = _autoMoveController;
+        int inputContext = autoMove?.KeyContextVersion ?? 0;
+        if (autoMove?.HasPendingInput == true)
+            return false;
+
         if (boardDiff.ChangedSquares < 2 || boardDiff.ChangedSquares > OptimisticMoveMaxChangedSquares)
             return false;
 
@@ -993,6 +1002,10 @@ partial class Program
             string predictedFen = board.ToFen();
 
             if (string.IsNullOrWhiteSpace(predictedFen) || predictedFen == _currentFEN)
+                return false;
+
+            // Input may have started while this frame was being evaluated.
+            if (autoMove?.HasPendingInput == true || (autoMove?.KeyContextVersion ?? 0) != inputContext)
                 return false;
 
             string optimisticBaseFen = _currentFEN;
@@ -1277,6 +1290,7 @@ partial class Program
 
     private static void ResetConfirmedBoardSnapshot()
     {
+        _autoMoveBoardValidation.Reset();
         _lastConfirmedBoardSnapshot?.Dispose();
         _lastConfirmedBoardSnapshot = null;
         _lastConfirmedBoardDiffSnapshot?.Dispose();

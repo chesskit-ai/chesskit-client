@@ -32,6 +32,19 @@ namespace ChessKit
         Notch
     }
 
+    public enum MoveDisplayMode
+    {
+        Arrows,
+        Pixels,
+        None
+    }
+
+    public enum AutoMoveMode
+    {
+        FullAuto,
+        SemiAuto
+    }
+
     public enum UsageAnalyticsConsent
     {
         Unknown,
@@ -52,7 +65,8 @@ namespace ChessKit
         AnalyzeBoth,
         CopyFen,
         ToggleEngineLines,
-        ToggleEvalBar
+        ToggleEvalBar,
+        PlayAutoMove
     }
 
     internal sealed class HotkeyBindings
@@ -64,6 +78,7 @@ namespace ChessKit
         public Keys CopyFen { get; set; } = Keys.F7;
         public Keys ToggleEngineLines { get; set; } = Keys.F8;
         public Keys ToggleEvalBar { get; set; } = Keys.F9;
+        public Keys PlayAutoMove { get; set; } = Keys.F6;
 
         public Keys GetKey(HotkeyCommand command) => command switch
         {
@@ -74,6 +89,7 @@ namespace ChessKit
             HotkeyCommand.CopyFen => CopyFen,
             HotkeyCommand.ToggleEngineLines => ToggleEngineLines,
             HotkeyCommand.ToggleEvalBar => ToggleEvalBar,
+            HotkeyCommand.PlayAutoMove => PlayAutoMove,
             _ => Keys.None
         };
 
@@ -88,6 +104,7 @@ namespace ChessKit
                 case HotkeyCommand.CopyFen: CopyFen = key; break;
                 case HotkeyCommand.ToggleEngineLines: ToggleEngineLines = key; break;
                 case HotkeyCommand.ToggleEvalBar: ToggleEvalBar = key; break;
+                case HotkeyCommand.PlayAutoMove: PlayAutoMove = key; break;
             }
         }
 
@@ -99,7 +116,8 @@ namespace ChessKit
             AnalyzeBoth = AnalyzeBoth,
             CopyFen = CopyFen,
             ToggleEngineLines = ToggleEngineLines,
-            ToggleEvalBar = ToggleEvalBar
+            ToggleEvalBar = ToggleEvalBar,
+            PlayAutoMove = PlayAutoMove
         };
 
         public void Normalize()
@@ -115,11 +133,11 @@ namespace ChessKit
             foreach (HotkeyCommand command in Enum.GetValues<HotkeyCommand>())
             {
                 Keys key = GetKey(command);
-                if (!IsValidFunctionKey(key) || !used.Add(key))
+                if (!IsValidKey(command, key) || !used.Add(key))
                 {
                     key = defaults.GetKey(command);
-                    while (used.Contains(key) && key < Keys.F12)
-                        key++;
+                    if (used.Contains(key))
+                        key = Enumerable.Range((int)Keys.F1, 12).Select(k => (Keys)k).First(k => !used.Contains(k));
                     SetKey(command, key);
                     used.Add(key);
                 }
@@ -127,6 +145,36 @@ namespace ChessKit
         }
 
         public static bool IsValidFunctionKey(Keys key) => key >= Keys.F1 && key <= Keys.F12;
+
+        public static bool IsValidKey(HotkeyCommand command, Keys key) =>
+            command == HotkeyCommand.PlayAutoMove ? IsValidAutoMoveKey(key) : IsValidFunctionKey(key);
+
+        public static bool IsValidAutoMoveKey(Keys key) =>
+            (key & Keys.Modifiers) == Keys.None && Enum.IsDefined(key) && key >= Keys.Back && key <= Keys.OemClear &&
+            key is not (Keys.Escape or Keys.ShiftKey or Keys.ControlKey or Keys.Menu or Keys.LWin or Keys.RWin or
+                Keys.LShiftKey or Keys.RShiftKey or Keys.LControlKey or Keys.RControlKey or Keys.LMenu or Keys.RMenu);
+
+        public static string KeyDisplayName(Keys key) => key switch
+        {
+            >= Keys.D0 and <= Keys.D9 => ((int)key - (int)Keys.D0).ToString(CultureInfo.InvariantCulture),
+            >= Keys.NumPad0 and <= Keys.NumPad9 => $"Num {(int)key - (int)Keys.NumPad0}",
+            Keys.Return => "Enter",
+            Keys.Back => "Backspace",
+            Keys.Prior => "Page Up",
+            Keys.Next => "Page Down",
+            Keys.Oemcomma => ",",
+            Keys.OemPeriod => ".",
+            Keys.OemMinus => "-",
+            Keys.Oemplus => "=",
+            Keys.OemQuestion => "/",
+            Keys.OemSemicolon => ";",
+            Keys.OemQuotes => "'",
+            Keys.OemOpenBrackets => "[",
+            Keys.OemCloseBrackets => "]",
+            Keys.OemPipe => "\\",
+            Keys.Oemtilde => "`",
+            _ => key.ToString()
+        };
     }
 
     internal sealed class AppSettings
@@ -166,6 +214,18 @@ namespace ChessKit
         public bool ToolbarEloLimitEnabled { get; set; } = false;
         public int ToolbarMaxEloRating { get; set; } = 2000;
         public EvalDisplayMode EvalDisplayMode { get; set; } = EvalDisplayMode.Bar;
+        private AutoMoveMode _autoMoveMode;
+        public AutoMoveMode AutoMoveMode
+        {
+            get => _autoMoveMode;
+            set => _autoMoveMode = Enum.IsDefined(value) ? value : AutoMoveMode.FullAuto;
+        }
+        private MoveDisplayMode _moveDisplayMode = MoveDisplayMode.Arrows;
+        public MoveDisplayMode MoveDisplayMode
+        {
+            get => _moveDisplayMode;
+            set => _moveDisplayMode = Enum.IsDefined(value) ? value : MoveDisplayMode.Arrows;
+        }
         public string AnalysisBoardEngineFileName { get; set; } = "";
         public string AnalysisBoardEnginePath { get; set; } = "";
         public int AnalysisBoardDepth { get; set; } = 12;

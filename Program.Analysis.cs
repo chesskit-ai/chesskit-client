@@ -2012,6 +2012,17 @@ partial class Program
         }
     }
 
+    private static string NormalizeAnalysisFen(string fen, char? sideOverride)
+    {
+        var parts = fen.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2) return fen;
+        if (sideOverride is 'w' or 'b') parts[1] = sideOverride.Value.ToString();
+        // Use the same history as move validation. Home-square occupancy alone
+        // cannot restore rights after a king/rook has moved and returned.
+        if (parts.Length >= 3) parts[2] = ValidateCastlingRights(parts[0], parts[2]);
+        return string.Join(' ', parts);
+    }
+
     // Speculative prefetch + the PV cache are OFF for Free Edition. The server's
     // per-move Free counter counts DISTINCT board placements, so prefetched
     // predictions over-counted the budget (and cache hits under-counted it),
@@ -2406,32 +2417,8 @@ partial class Program
                     Log($"[{DateTime.Now:HH:mm:ss}] Playing as WHITE - rotation: {needsRotation}");
                 }
 
-                // Fix the FEN and validate castling rights
-                var parts = fenForAnalysis.Split(' ');
-                if (parts.Length >= 2)
-                {
-                    if (!useAuthoritativeAnalysisBoardTurn)
-                    {
-                        parts[1] = isBlackPerspective ? "b" : "w";
-                    }
-
-                    if (parts.Length >= 3)
-                    {
-                        string boardPosition = parts[0];
-                        string sourceCastling = parts[2] == "-"
-                            ? InferCastlingRightsFromBoard(boardPosition)
-                            : parts[2];
-                        string validCastling = ValidateCastlingRights(boardPosition, sourceCastling);
-
-                        if (validCastling != parts[2])
-                        {
-                            Log($"[{DateTime.Now:HH:mm:ss}] Fixed invalid castling: {parts[2]} -> {validCastling}");
-                            parts[2] = validCastling;
-                        }
-                    }
-
-                    fenForAnalysis = string.Join(" ", parts);
-                }
+                fenForAnalysis = NormalizeAnalysisFen(fenForAnalysis,
+                    useAuthoritativeAnalysisBoardTurn ? null : isBlackPerspective ? 'b' : 'w');
 
                 Log($"[{DateTime.Now:HH:mm:ss}] Analyzing: {fenForAnalysis}");
 

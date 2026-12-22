@@ -21,12 +21,6 @@ namespace ChessKit
 
         public event Func<Keys, bool>? KeyPressed;
 
-        private static readonly HashSet<Keys> FunctionKeys = new()
-        {
-            Keys.F1, Keys.F2, Keys.F3, Keys.F4, Keys.F5, Keys.F6,
-            Keys.F7, Keys.F8, Keys.F9, Keys.F10, Keys.F11, Keys.F12
-        };
-
         public GlobalKeyListener()
         {
             _hookProc = HookCallback;
@@ -45,7 +39,7 @@ namespace ChessKit
             _running = true;
             _hookThread.SetApartmentState(ApartmentState.STA);
             _hookThread.Start();
-            DebugRuntime.WriteLine("[INFO] Global key listener started - suppressing mapped F1-F12 hotkeys");
+            DebugRuntime.WriteLine("[INFO] Global key listener started - suppressing active mapped hotkeys only");
         }
 
         public void Stop()
@@ -111,9 +105,6 @@ namespace ChessKit
             var hook = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
             Keys key = (Keys)hook.vkCode;
 
-            if (!FunctionKeys.Contains(key))
-                return CallNextHookEx(_hookId, nCode, wParam, lParam);
-
             bool keyDown = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
             bool keyUp = message == WM_KEYUP || message == WM_SYSKEYUP;
 
@@ -142,7 +133,11 @@ namespace ChessKit
             {
                 try
                 {
-                    bool handled = KeyPressed?.Invoke(key) == true;
+                    Keys keyData = key;
+                    if (IsDown(Keys.ControlKey)) keyData |= Keys.Control;
+                    if (IsDown(Keys.ShiftKey)) keyData |= Keys.Shift;
+                    if (IsDown(Keys.Menu)) keyData |= Keys.Alt;
+                    bool handled = !IsDown(Keys.LWin) && !IsDown(Keys.RWin) && KeyPressed?.Invoke(keyData) == true;
                     if (handled)
                     {
                         lock (_pressedKeys)
@@ -166,6 +161,8 @@ namespace ChessKit
         }
 
         private const int WM_QUIT = 0x0012;
+
+        private static bool IsDown(Keys key) => (GetAsyncKeyState((int)key) & 0x8000) != 0;
 
         private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -227,5 +224,8 @@ namespace ChessKit
 
         [DllImport("user32.dll")]
         private static extern IntPtr DispatchMessage(ref MSG lpMsg);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int key);
     }
 }

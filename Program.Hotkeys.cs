@@ -14,6 +14,9 @@ partial class Program
 
         switch (command)
         {
+            case HotkeyCommand.PlayAutoMove:
+                RequestSemiAutoMove();
+                break;
             case HotkeyCommand.ToggleOverlay:
                 if (TryRecoverHiddenSettingsToolbarFromToggleHotkey())
                     break;

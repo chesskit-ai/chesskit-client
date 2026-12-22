@@ -795,7 +795,8 @@ partial class Program
     private static int _suspectEmptyFenFrames = 0;
     private static readonly int _suspectEmptyFenThreshold = 3;
 
-    // Evaluation bar state
+    // Move/evaluation display state
+    private static MoveDisplayMode _moveDisplayMode = MoveDisplayMode.Arrows;
     private static bool _evalBarEnabled = false;
     private static EvalDisplayMode _evalDisplayMode = EvalDisplayMode.Bar;
     private static double _lastEvaluation = 0.0;

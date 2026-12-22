@@ -18,6 +18,13 @@ namespace ChessKit
         private readonly Func<bool> _isStartupComplete;
         private readonly Func<Control?> _getOverlay;
         private readonly Action<string> _log;
+        private readonly Func<bool> _canUseAutoMoveKey;
+        private readonly Func<long> _getAutoMoveContextVersion;
+        private volatile bool _autoMoveKeyEnabled;
+        private volatile bool _bindingCaptureActive;
+        private int _dispatchGeneration;
+        private DateTime _resumeHotkeysUtc;
+        internal long? AutoMoveDispatchContextVersion { get; private set; }
 
         private HotkeyBindings _hotkeys;
         private GlobalKeyListener? _keyListener;
@@ -47,12 +54,16 @@ namespace ChessKit
             HotkeyBindings initialBindings,
             Func<bool> isStartupComplete,
             Func<Control?> getOverlay,
-            Action<string> log)
+            Action<string> log,
+            Func<bool>? canUseAutoMoveKey = null,
+            Func<long>? getAutoMoveContextVersion = null)
         {
             _hotkeys = initialBindings;
             _isStartupComplete = isStartupComplete;
             _getOverlay = getOverlay;
             _log = log;
+            _canUseAutoMoveKey = canUseAutoMoveKey ?? (() => true);
+            _getAutoMoveContextVersion = getAutoMoveContextVersion ?? (() => 0);
         }
 
         /// <summary>
@@ -75,7 +86,24 @@ namespace ChessKit
         /// </summary>
         internal void SetBindings(HotkeyBindings bindings)
         {
+            Interlocked.Increment(ref _dispatchGeneration);
             _hotkeys = bindings;
+            RebindRegisteredHotkeys();
+        }
+
+        internal void SetAutoMoveKeyEnabled(bool enabled)
+        {
+            if (_autoMoveKeyEnabled == enabled) return;
+            _autoMoveKeyEnabled = enabled;
+            Interlocked.Increment(ref _dispatchGeneration);
+            RebindRegisteredHotkeys();
+        }
+
+        internal void SetBindingCaptureActive(bool active)
+        {
+            _bindingCaptureActive = active;
+            _resumeHotkeysUtc = active ? DateTime.MaxValue : DateTime.UtcNow.AddMilliseconds(350);
+            Interlocked.Increment(ref _dispatchGeneration);
             RebindRegisteredHotkeys();
         }
 
@@ -100,8 +128,8 @@ namespace ChessKit
             if (_registeredHotkeys == null)
                 return;
 
-            _registeredHotkeys.KeyPressed += SafeHandleKeyPress;
-            _registeredHotkeys.UpdateBindings(_hotkeys);
+            _registeredHotkeys.KeyPressed += key => DispatchKeyPress(key);
+            RebindRegisteredHotkeys();
         }
 
         /// <summary>
@@ -113,20 +141,35 @@ namespace ChessKit
         internal void StartGlobalListener()
         {
             _keyListener = new GlobalKeyListener();
-            _keyListener.KeyPressed += key =>
-            {
-                if (ResolveHotkeyCommand(key) == null)
-                    return false;
-
-                Control? overlay = _getOverlay();
-                if (overlay?.InvokeRequired == true)
-                    overlay.BeginInvoke(new Action(() => SafeHandleKeyPress(key)));
-                else
-                    SafeHandleKeyPress(key);
-
-                return true;
-            };
+            _keyListener.KeyPressed += DispatchKeyPress;
             _keyListener.Start();
+        }
+
+        private bool DispatchKeyPress(Keys key)
+        {
+            var command = ResolveHotkeyCommand(key);
+            if (_bindingCaptureActive || command == null) return false;
+            Control? overlay = _getOverlay();
+            DateTime pressedAt = DateTime.UtcNow;
+            int generation = Volatile.Read(ref _dispatchGeneration);
+            long context = command == HotkeyCommand.PlayAutoMove ? _getAutoMoveContextVersion() : 0;
+            void Dispatch()
+            {
+                if (generation != Volatile.Read(ref _dispatchGeneration)) return;
+                if (command == HotkeyCommand.PlayAutoMove &&
+                    (context != _getAutoMoveContextVersion() || DateTime.UtcNow - pressedAt >= TimeSpan.FromMilliseconds(250)))
+                {
+                    _log("[AUTO] semi-auto press dropped: position/attempt changed or key dispatch expired; no move queued");
+                    return;
+                }
+                long? previousContext = AutoMoveDispatchContextVersion;
+                AutoMoveDispatchContextVersion = command == HotkeyCommand.PlayAutoMove ? context : null;
+                try { SafeHandleKeyPress(key); }
+                finally { AutoMoveDispatchContextVersion = previousContext; }
+            }
+            if (overlay?.InvokeRequired == true) overlay.BeginInvoke((Action)Dispatch);
+            else Dispatch();
+            return true;
         }
 
         /// <summary>
@@ -142,6 +185,7 @@ namespace ChessKit
 
         private void SafeHandleKeyPress(Keys key)
         {
+            if (_bindingCaptureActive || DateTime.UtcNow < _resumeHotkeysUtc) return;
             // Ignore hotkeys until startup finishes. Both hotkey listeners funnel
             // through here, and one of them is live before the license check, so a
             // key pressed during the loading splash would otherwise run feature
@@ -186,7 +230,11 @@ namespace ChessKit
         {
             void Rebind()
             {
-                try { _registeredHotkeys?.UpdateBindings(_hotkeys); }
+                try
+                {
+                    if (_bindingCaptureActive) _registeredHotkeys?.SuspendBindings();
+                    else _registeredHotkeys?.UpdateBindings(_hotkeys, _autoMoveKeyEnabled);
+                }
                 catch (Exception ex) { _log($"[KEY ERROR] Failed to rebind system hotkeys: {ex.Message}"); }
             }
 
@@ -225,6 +273,8 @@ namespace ChessKit
                 return HotkeyCommand.ToggleEngineLines;
             if (_hotkeys.ToggleEvalBar == key)
                 return HotkeyCommand.ToggleEvalBar;
+            if (_hotkeys.PlayAutoMove == key && _autoMoveKeyEnabled && _canUseAutoMoveKey())
+                return HotkeyCommand.PlayAutoMove;
             return null;
         }
 

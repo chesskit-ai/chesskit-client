@@ -3,6 +3,7 @@ namespace ChessKit
     internal sealed class KeyBindingsForm : Form
     {
         private readonly Dictionary<HotkeyCommand, ComboBox> _comboBoxes = new();
+        private readonly KeyCaptureBox _autoMoveKeyBox;
         private readonly Label _statusLabel;
         private readonly Button _saveButton;
         private readonly HotkeyBindings _bindings;
@@ -29,9 +30,13 @@ namespace ChessKit
             ForeColor = Color.FromArgb(238, 238, 242);
             Font = new Font("Segoe UI", 10f);
 
+            _autoMoveKeyBox = new KeyCaptureBox(_bindings.PlayAutoMove, key =>
+                _comboBoxes.Values.Any(combo => Equals(combo.SelectedItem, key))
+                    ? $"{HotkeyBindings.KeyDisplayName(key)} is already assigned." : null);
+
             var title = new Label
             {
-                Text = "Function Key Bindings",
+                Text = "Key Bindings",
                 AutoSize = false,
                 Left = 20,
                 Top = 18,
@@ -55,6 +60,14 @@ namespace ChessKit
                     TextAlign = ContentAlignment.MiddleLeft
                 };
                 Controls.Add(label);
+
+                if (command == HotkeyCommand.PlayAutoMove)
+                {
+                    _autoMoveKeyBox.Bounds = new Rectangle(250, y, 130, 30);
+                    Controls.Add(_autoMoveKeyBox);
+                    y += 38;
+                    continue;
+                }
 
                 var combo = new ComboBox
                 {
@@ -94,7 +107,10 @@ namespace ChessKit
             {
                 var defaults = new HotkeyBindings();
                 foreach (HotkeyCommand command in Enum.GetValues<HotkeyCommand>())
-                    _comboBoxes[command].SelectedItem = defaults.GetKey(command);
+                {
+                    if (command == HotkeyCommand.PlayAutoMove) _autoMoveKeyBox.SetBinding(defaults.PlayAutoMove);
+                    else _comboBoxes[command].SelectedItem = defaults.GetKey(command);
+                }
                 ValidateBindings();
             };
             Controls.Add(resetButton);
@@ -113,9 +129,19 @@ namespace ChessKit
 
                 foreach (var pair in _comboBoxes)
                     _bindings.SetKey(pair.Key, (Keys)pair.Value.SelectedItem!);
+                _bindings.PlayAutoMove = _autoMoveKeyBox.Binding;
                 DialogResult = DialogResult.OK;
             };
             Controls.Add(_saveButton);
+
+            _autoMoveKeyBox.BindingChanged += () => ValidateBindings();
+            _autoMoveKeyBox.CaptureCancelled += () => ValidateBindings();
+            _autoMoveKeyBox.ValidationFailed += message =>
+            {
+                _statusLabel.Text = message;
+                _statusLabel.ForeColor = Color.FromArgb(255, 120, 120);
+                _saveButton.Enabled = false;
+            };
 
             Layout += (_, _) =>
             {
@@ -135,6 +161,7 @@ namespace ChessKit
         private bool ValidateBindings()
         {
             var selected = _comboBoxes.ToDictionary(p => p.Key, p => (Keys)p.Value.SelectedItem!);
+            selected[HotkeyCommand.PlayAutoMove] = _autoMoveKeyBox.Binding;
             var duplicate = selected
                 .GroupBy(p => p.Value)
                 .FirstOrDefault(g => g.Count() > 1);
@@ -147,10 +174,10 @@ namespace ChessKit
                 return false;
             }
 
-            if (selected.Values.Any(k => !HotkeyBindings.IsValidFunctionKey(k)))
+            if (selected.Any(p => !HotkeyBindings.IsValidKey(p.Key, p.Value)))
             {
                 _statusLabel.ForeColor = Color.FromArgb(255, 120, 120);
-                _statusLabel.Text = "Only F1-F12 keys are supported.";
+                _statusLabel.Text = "Invalid key binding.";
                 _saveButton.Enabled = false;
                 return false;
             }
@@ -187,6 +214,7 @@ namespace ChessKit
             HotkeyCommand.CopyFen => "Copy FEN",
             HotkeyCommand.ToggleEngineLines => "Engine lines",
             HotkeyCommand.ToggleEvalBar => "Eval bar",
+            HotkeyCommand.PlayAutoMove => "Semi Auto move",
             _ => command.ToString()
         };
     }

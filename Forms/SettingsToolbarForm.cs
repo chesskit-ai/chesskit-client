@@ -89,6 +89,10 @@ namespace ChessKit
         private bool _humanAdaptiveEnabled = true;
         private HumanPlayProfile _humanPlayProfile = HumanPlayProfile.Balanced;
         private EvalDisplayMode _evalDisplayMode = EvalDisplayMode.Bar;
+        private MoveDisplayMode _moveDisplayMode = MoveDisplayMode.Arrows;
+        private bool _autoMoveEnabled;
+        private AutoMoveMode _autoMoveMode;
+        private bool _autoMoveKeyCaptureOpen;
         private bool _showTaskbarIcon = true;
         private bool _showTaskbarWindow = true;
         private bool _settingsToolbarHidden = false;
@@ -331,6 +335,7 @@ namespace ChessKit
                 _humanAdaptiveEnabled = settings.HumanAdaptiveEnabled;
                 _humanPlayProfile = settings.HumanPlayProfile;
                 _evalDisplayMode = settings.EvalDisplayMode;
+                _moveDisplayMode = settings.MoveDisplayMode;
                 _maxDepth = BuildLimits.ClampDepth(settings.ToolbarDepth);
                 _infiniteAnalysis = BuildLimits.AllowInfiniteAnalysis && settings.ToolbarInfiniteAnalysis;
                 _initialDepth = GetEffectiveInitialDepth();
@@ -340,11 +345,6 @@ namespace ChessKit
                 _coachLevel = Math.Clamp(settings.ToolbarCoachLevel, 1, 10);
                 _coachMarkCount = Math.Clamp(settings.ToolbarCoachMarkCount, 1, 3);
                 _coachCardEnabled = settings.ToolbarCoachCardEnabled;
-                // Older free builds capped this at 1. In the Free Edition, lift that
-                // old saved value to the intended default while still allowing users
-                // to manually choose fewer lines later.
-                if (BuildLimits.IsFreeEdition && settings.ToolbarArrowCount <= 1)
-                    _arrowCount = BuildLimits.ClampLines(3);
                 _hashSize = ClampHashSize(settings.ToolbarHashMb);
                 _eloLimitEnabled = settings.ToolbarEloLimitEnabled;
                 _maxEloRating = Math.Clamp(settings.ToolbarMaxEloRating, 800, 3000);
@@ -356,6 +356,7 @@ namespace ChessKit
                 _usageAnalyticsConsent = settings.UsageAnalyticsConsent;
                 _hotkeys = settings.Hotkeys?.Clone() ?? new HotkeyBindings();
                 _hotkeys.Normalize();
+                _autoMoveMode = settings.AutoMoveMode;
             }
             catch (Exception ex)
             {
@@ -378,6 +379,8 @@ namespace ChessKit
             settings.HumanAdaptiveEnabled = _humanAdaptiveEnabled;
             settings.HumanPlayProfile = _humanPlayProfile;
             settings.EvalDisplayMode = _evalDisplayMode;
+            settings.MoveDisplayMode = _moveDisplayMode;
+            settings.AutoMoveMode = _autoMoveMode;
             settings.ToolbarInitialDepth = GetEffectiveInitialDepth();
             settings.ToolbarDepth = _maxDepth;
             settings.ToolbarInfiniteAnalysis = BuildLimits.AllowInfiniteAnalysis && _infiniteAnalysis;
@@ -720,6 +723,22 @@ namespace ChessKit
         public bool GetHumanAdaptiveEnabled() => _humanAdaptiveEnabled;
         public HumanPlayProfile GetHumanPlayProfile() => _humanPlayProfile;
         public EvalDisplayMode GetEvalDisplayMode() => _evalDisplayMode;
+        public MoveDisplayMode GetMoveDisplayMode() => _moveDisplayMode;
+        public AutoMoveMode GetAutoMoveMode() => _autoMoveMode;
+        internal bool AutoMoveSettingsOpen => _isExpanded || _autoMoveKeyCaptureOpen;
+
+        public void SyncAutoMoveState(bool enabled)
+        {
+            if (InvokeRequired) { BeginInvoke(new Action(() => SyncAutoMoveState(enabled))); return; }
+            _autoMoveEnabled = enabled;
+            var button = _buttons.FirstOrDefault(b => b.SettingKey == "AutoMove");
+            if (button != null)
+            {
+                button.IsActive = enabled;
+                button.Tooltip = enabled ? "Auto move ON (Esc to stop)" : "Auto move (Esc to stop)";
+            }
+            Invalidate();
+        }
         public bool GetShowTaskbarIcon() => _showTaskbarIcon;
         public bool GetShowTaskbarWindowEnabled() => _showTaskbarWindow;
 
@@ -1058,6 +1077,42 @@ namespace ChessKit
 
             // Separator
             x += 5;
+
+            // Move-display selector stays visible without opening settings.
+            _buttons.Add(new ToolbarButton
+            {
+                IconPaths = IconRenderer.Paths.ArrowUpRight,
+                Tooltip = _moveDisplayMode == MoveDisplayMode.Arrows ? "Hide arrows" : "Show arrows",
+                Bounds = new Rectangle(x, y, 28, 24),
+                Action = () => ToggleMoveDisplayMode(MoveDisplayMode.Arrows),
+                Type = ButtonType.Toggle,
+                SettingKey = "MoveDisplayArrows",
+                IsActive = _moveDisplayMode == MoveDisplayMode.Arrows
+            });
+            x += 29;
+            _buttons.Add(new ToolbarButton
+            {
+                IconPaths = IconRenderer.Paths.SquareDot,
+                Tooltip = _moveDisplayMode == MoveDisplayMode.Pixels ? "Hide pixels" : "Show pixels",
+                Bounds = new Rectangle(x, y, 28, 24),
+                Action = () => ToggleMoveDisplayMode(MoveDisplayMode.Pixels),
+                Type = ButtonType.Toggle,
+                SettingKey = "MoveDisplayPixels",
+                IsActive = _moveDisplayMode == MoveDisplayMode.Pixels
+            });
+            x += 33;
+
+            _buttons.Add(new ToolbarButton
+            {
+                IconPaths = IconRenderer.Paths.MousePointer,
+                Tooltip = "Auto move (Esc to stop)",
+                Bounds = new Rectangle(x, y, 28, 24),
+                Action = () => SettingChanged?.Invoke("AutoMoveEnabled", !_autoMoveEnabled),
+                Type = ButtonType.Toggle,
+                SettingKey = "AutoMove",
+                IsActive = _autoMoveEnabled
+            });
+            x += 33;
 
             // Eval bar toggle
             _buttons.Add(new ToolbarButton
@@ -1767,6 +1822,33 @@ namespace ChessKit
             SettingChanged?.Invoke("EvalDisplayMode", _evalDisplayMode);
         }
 
+        private void ToggleMoveDisplayMode(MoveDisplayMode mode) =>
+            SelectMoveDisplayMode(_moveDisplayMode == mode ? MoveDisplayMode.None : mode);
+
+        private void SelectMoveDisplayMode(MoveDisplayMode mode)
+        {
+            if (_moveDisplayMode == mode)
+                return;
+
+            _moveDisplayMode = mode;
+            var arrowsButton = _buttons.FirstOrDefault(b => b.SettingKey == "MoveDisplayArrows");
+            var pixelsButton = _buttons.FirstOrDefault(b => b.SettingKey == "MoveDisplayPixels");
+            if (arrowsButton != null)
+            {
+                arrowsButton.IsActive = mode == MoveDisplayMode.Arrows;
+                arrowsButton.Tooltip = arrowsButton.IsActive ? "Hide arrows" : "Show arrows";
+            }
+            if (pixelsButton != null)
+            {
+                pixelsButton.IsActive = mode == MoveDisplayMode.Pixels;
+                pixelsButton.Tooltip = pixelsButton.IsActive ? "Hide pixels" : "Show pixels";
+            }
+
+            SaveAppSettings();
+            SettingChanged?.Invoke("MoveDisplayMode", _moveDisplayMode);
+            Invalidate();
+        }
+
         private void ToggleTaskbarIconSetting()
         {
             _showTaskbarIcon = !_showTaskbarIcon;
@@ -1827,6 +1909,8 @@ namespace ChessKit
 
         private void OpenKeyBindingsDialog()
         {
+            SettingChanged?.Invoke("AutoMoveEnabled", false);
+            SettingChanged?.Invoke("BindingCaptureActive", true);
             SettingChanged?.Invoke("ObstructingUiActive", true);
             try
             {
@@ -1849,6 +1933,7 @@ namespace ChessKit
             }
             finally
             {
+                SettingChanged?.Invoke("BindingCaptureActive", false);
                 SettingChanged?.Invoke("ObstructingUiActive", false);
             }
         }
@@ -1910,6 +1995,9 @@ namespace ChessKit
                 if (_isExpanded)
                 {
                     if (GetKeyBindingsButtonRect().Contains(contentHitTestPos)) newAppHover = "keys";
+                    else if (GetAutoMoveModeRect(AutoMoveMode.FullAuto).Contains(contentHitTestPos)) newAppHover = "autoFull";
+                    else if (GetAutoMoveModeRect(AutoMoveMode.SemiAuto).Contains(contentHitTestPos)) newAppHover = "autoSemi";
+                    else if (GetAutoMoveKeyRect().Contains(contentHitTestPos)) newAppHover = "autoKey";
                     else if (GetEvalDisplayModeButtonRect().Contains(contentHitTestPos)) newAppHover = "evalmode";
                     else if (GetHardwareIdButtonRect().Contains(contentHitTestPos)) newAppHover = "hwid";
                     else if (GetLicenseStatusButtonRect().Contains(contentHitTestPos)) newAppHover = "license";
@@ -1995,6 +2083,13 @@ namespace ChessKit
                 {
                     if (HandleExpandedScrollbarMouseDown(clickPos))
                     {
+                        m.Result = IntPtr.Zero;
+                        return;
+                    }
+
+                    if (HandleAutoMoveSettingsClick(contentClickPos))
+                    {
+                        Invalidate();
                         m.Result = IntPtr.Zero;
                         return;
                     }
@@ -2411,19 +2506,20 @@ namespace ChessKit
 
         private void UpdateHoverTooltip(ToolbarButton? button, Point mousePos)
         {
-            if (button == null || string.IsNullOrWhiteSpace(button.Tooltip))
+            string? text = _hoveredAppAction == "autoKey" ? "Set Semi Auto move key" : button?.Tooltip;
+            if (string.IsNullOrWhiteSpace(text))
             {
                 _buttonToolTip.Hide(this);
                 _visibleTooltipText = "";
                 return;
             }
 
-            if (_visibleTooltipText == button.Tooltip)
+            if (_visibleTooltipText == text)
                 return;
 
             _buttonToolTip.Hide(this);
-            _buttonToolTip.Show(button.Tooltip, this, mousePos.X + 12, mousePos.Y + 22, 4000);
-            _visibleTooltipText = button.Tooltip;
+            _buttonToolTip.Show(text, this, mousePos.X + 12, mousePos.Y + 22, 4000);
+            _visibleTooltipText = text;
         }
 
         // Explains the vision/server connection dot, anchored just below it.
@@ -3393,6 +3489,8 @@ namespace ChessKit
             DrawSectionCard(g, analysisRect, "Engine Analysis");
             DrawSectionCard(g, speculativeRect, "Speculative Analysis");
             DrawSectionCard(g, appRect, "App Settings");
+            DrawSectionCard(g, GetAutoMoveSectionRect(), "Auto Move");
+            DrawAutoMoveSettings(g);
 
             int x = analysisRect.X + ExpandedCardPadding;
             int y = analysisRect.Y + ExpandedHeaderTop;
@@ -3404,7 +3502,13 @@ namespace ChessKit
             DrawSlider(g, x, y, "Threads", GetEngineThreads(), 1, BuildLimits.MaxThreads);
             y += lineHeight;
 
-            DrawSlider(g, x, y, "Arrows / Lines", GetArrowCount(), 1, BuildLimits.MaxLines, !_coachModeEnabled);
+            string moveCountLabel = _moveDisplayMode switch
+            {
+                MoveDisplayMode.Pixels => "Pixels / Lines",
+                MoveDisplayMode.None => "Moves / Lines",
+                _ => "Arrows / Lines"
+            };
+            DrawSlider(g, x, y, moveCountLabel, GetArrowCount(), 1, BuildLimits.MaxLines, !_coachModeEnabled);
             y += lineHeight;
 
             DrawSlider(g, x, y, "Coach Level", GetCoachLevel(), 1, 10, _coachModeEnabled);
@@ -4319,7 +4423,7 @@ namespace ChessKit
         {
             if (label.Contains("Depth")) return "MaxDepth";
             if (label.Contains("Threads")) return "Threads";
-            if (label.Contains("Arrows")) return "Arrows";
+            if (label.Contains("Arrows") || label.Contains("Pixels")) return "Arrows";
             if (label.Contains("Coach Level")) return "CoachLevel";
             if (label.Contains("Coach Marks")) return "CoachMarks";
             if (label.Contains("Hash")) return "Hash";
@@ -4522,11 +4626,108 @@ namespace ChessKit
 
         private Rectangle GetSpeculativeSectionRect()
         {
-            var analysisRect = GetAnalysisSectionRect();
+            var analysisRect = GetAutoMoveSectionRect();
             // The Bullet profile row adds one 40px row when visible; the note
             // block keeps its height because everything below shifts with it.
             int height = SpeculativeSectionHeight + (ShowBulletProfileRow ? ExpandedRowHeight : 0);
             return new Rectangle(analysisRect.X, analysisRect.Bottom + ExpandedSectionGap, analysisRect.Width, height);
+        }
+
+        private Rectangle GetAutoMoveSectionRect()
+        {
+            var analysis = GetAnalysisSectionRect();
+            return new Rectangle(analysis.X, analysis.Bottom + ExpandedSectionGap, analysis.Width,
+                ExpandedHeaderTop + 2 * ExpandedRowHeight + 18);
+        }
+
+        private Rectangle GetAutoMoveModeRect(AutoMoveMode mode)
+        {
+            var section = GetAutoMoveSectionRect();
+            int x = section.X + ExpandedCardPadding + SliderLabelWidth;
+            int width = Math.Min(170, (section.Right - ExpandedCardPadding - x) / 2);
+            return new Rectangle(x + (mode == AutoMoveMode.SemiAuto ? width : 0),
+                section.Y + ExpandedHeaderTop + 4, width, 32);
+        }
+
+        private Rectangle GetAutoMoveKeyRect()
+        {
+            var mode = GetAutoMoveModeRect(AutoMoveMode.FullAuto);
+            return new Rectangle(mode.X, mode.Y + ExpandedRowHeight, mode.Width, mode.Height);
+        }
+
+        private void DrawAutoMoveSettings(Graphics g)
+        {
+            var section = GetAutoMoveSectionRect();
+            using var pen = new Pen(Color.FromArgb(160, 160, 160));
+            using var format = new StringFormat { LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
+            var full = GetAutoMoveModeRect(AutoMoveMode.FullAuto);
+            g.DrawString("Mode", _labelFont, _textBrush,
+                new Rectangle(section.X + ExpandedCardPadding, full.Y, SliderLabelWidth, full.Height), format);
+            foreach (AutoMoveMode mode in Enum.GetValues<AutoMoveMode>())
+            {
+                var rect = GetAutoMoveModeRect(mode);
+                using var fill = new SolidBrush(_autoMoveMode == mode
+                    ? Color.FromArgb(55, 105, 155) : Color.FromArgb(42, 42, 46));
+                g.FillRectangle(fill, rect);
+                g.DrawRectangle(pen, rect);
+                using var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                g.DrawString(mode == AutoMoveMode.FullAuto ? "Full Auto" : "Semi Auto", _labelFont, _textBrush, rect, center);
+            }
+            var key = GetAutoMoveKeyRect();
+            g.DrawString("Move key", _labelFont, _textBrush,
+                new Rectangle(section.X + ExpandedCardPadding, key.Y, SliderLabelWidth, key.Height), format);
+            using var keyFill = new SolidBrush(Color.FromArgb(42, 42, 46));
+            g.FillRectangle(keyFill, key);
+            g.DrawRectangle(pen, key);
+            g.DrawString(HotkeyBindings.KeyDisplayName(_hotkeys.PlayAutoMove), _labelFont, _textBrush,
+                new Rectangle(key.X + 10, key.Y, key.Width - 32, key.Height), format);
+            IconRenderer.Draw(g, IconRenderer.Paths.Keyboard,
+                new Rectangle(key.Right - 23, key.Y + 8, 16, 16), Color.White);
+        }
+
+        private bool HandleAutoMoveSettingsClick(Point point)
+        {
+            foreach (AutoMoveMode mode in Enum.GetValues<AutoMoveMode>())
+            {
+                if (!GetAutoMoveModeRect(mode).Contains(point)) continue;
+                if (_autoMoveMode != mode)
+                {
+                    _autoMoveMode = mode;
+                    SaveAppSettings();
+                    SettingChanged?.Invoke("AutoMoveMode", mode);
+                }
+                return true;
+            }
+            if (!GetAutoMoveKeyRect().Contains(point)) return false;
+            OpenAutoMoveKeyBinding();
+            return true;
+        }
+
+        private void OpenAutoMoveKeyBinding()
+        {
+            if (_autoMoveKeyCaptureOpen) return;
+            _autoMoveKeyCaptureOpen = true;
+            SettingChanged?.Invoke("AutoMoveEnabled", false);
+            SettingChanged?.Invoke("BindingCaptureActive", true);
+            SettingChanged?.Invoke("ObstructingUiActive", true);
+            try
+            {
+                using var dialog = new MoveKeyBindingForm(_hotkeys);
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                {
+                    _hotkeys.PlayAutoMove = dialog.Result;
+                    SaveAppSettings();
+                    SettingChanged?.Invoke("KeyBindingsChanged", _hotkeys.Clone());
+                    Invalidate();
+                }
+            }
+            finally
+            {
+                _autoMoveKeyCaptureOpen = false;
+                SettingChanged?.Invoke("BindingCaptureActive", false);
+                SettingChanged?.Invoke("ObstructingUiActive", false);
+            }
         }
 
         private Rectangle GetAppSectionRect()

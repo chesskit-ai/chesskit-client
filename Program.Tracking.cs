@@ -584,6 +584,9 @@ partial class Program
         if (_currentFenIsAnalysisBoard || IsActiveAnalysisBoardFen(_currentFEN))
             return false;
 
+        if (ScreenCapture.IsCaptureUnavailable)
+            return true;
+
         if (_trackedHwnd == IntPtr.Zero || !_lastTrackedBox.HasValue)
             return true;
 

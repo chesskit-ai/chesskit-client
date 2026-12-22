@@ -145,9 +145,14 @@ partial class Program
                 ShowFreeUpsell();
                 break;
 
+            case "BindingCaptureActive":
+                _hotkeyController?.SetBindingCaptureActive(value is true);
+                break;
+
             case "KeyBindingsChanged":
                 if (value is HotkeyBindings bindings)
                 {
+                    _autoMoveController?.SetEnabled(false, "key bindings changed");
                     var updatedHotkeys = bindings.Clone();
                     updatedHotkeys.Normalize();
                     var settings = _appSettingsManager.Load();
@@ -497,6 +502,7 @@ partial class Program
                 break;
 
             case "CoachModeEnabled":
+                _autoMoveController?.SetEnabled(false, "coach mode changed");
                 _coachModeEnabled = value is bool coachEnabled && coachEnabled;
                 AppUsageTelemetryClient.QueueFeatureToggle("coach", _coachModeEnabled);
                 _settingsToolbar?.SyncCoachModeState(_coachModeEnabled);
@@ -638,6 +644,57 @@ partial class Program
 
                     Log($"[Settings] Eval display mode changed: {_evalDisplayMode}");
                 }
+                break;
+
+            case "MoveDisplayMode":
+                if (value is MoveDisplayMode moveDisplayMode && Enum.IsDefined(moveDisplayMode))
+                {
+                    _moveDisplayMode = moveDisplayMode;
+                    _overlay?.SetMoveDisplayMode(_moveDisplayMode);
+
+                    var settings = _appSettingsManager.Load();
+                    settings.MoveDisplayMode = _moveDisplayMode;
+                    _appSettingsManager.Save(settings);
+
+                    Log($"[Settings] Move display mode changed: {_moveDisplayMode}");
+                }
+                break;
+
+            case "AutoMoveEnabled":
+                bool enableAutoMove = value is bool autoMoveEnabled && autoMoveEnabled;
+                if (enableAutoMove && ScreenCapture.IsCaptureUnavailable)
+                {
+                    _settingsToolbar?.ShowTransientStatus("Screen capture unavailable", 3500);
+                    _settingsToolbar?.SyncAutoMoveState(false);
+                    break;
+                }
+                if (enableAutoMove && _coachModeEnabled)
+                {
+                    _settingsToolbar?.ShowTransientStatus("Auto move unavailable in Coach Mode", 4000);
+                    _settingsToolbar?.SyncAutoMoveState(false);
+                    break;
+                }
+                if (enableAutoMove && (!_continuousAnalysisEnabled || !_isTracking || _currentFenIsAnalysisBoard))
+                {
+                    _settingsToolbar?.ShowTransientStatus("Start external board analysis first", 3500);
+                    _settingsToolbar?.SyncAutoMoveState(false);
+                    break;
+                }
+                if (enableAutoMove && !_analysisBothEnabled)
+                {
+                    // Both modes consume the real side-to-move result, never an
+                    // analysis forced to the user's previously selected color.
+                    _analysisBothEnabled = true;
+                    _waitingForOpponentMove = false;
+                    _settingsToolbar?.SyncAnalysisState("BOTH");
+                    _ = Task.Run(() => TryQueueAnalysis(_analysisIsBlackPerspective, force: true));
+                }
+                if (enableAutoMove) _autoMoveCaptureBlocked = false;
+                _autoMoveController?.SetEnabled(enableAutoMove, "settings toggle");
+                break;
+
+            case "AutoMoveMode":
+                if (value is AutoMoveMode autoMode) _autoMoveController?.SetMode(autoMode);
                 break;
 
             case "ShowEngineLines":

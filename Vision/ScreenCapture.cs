@@ -12,6 +12,14 @@ using Buffer = System.Buffer;  // Explicitly use System.Buffer
 
 namespace ChessKit
 {
+    internal sealed class ScreenCaptureUnavailableException : IOException
+    {
+        public Rectangle Region { get; }
+        public ScreenCaptureUnavailableException(Rectangle region, System.ComponentModel.Win32Exception inner)
+            : base($"Screen capture unavailable (Win32 {inner.NativeErrorCode}, region={region}): {inner.Message}", inner)
+            => Region = region;
+    }
+
     /// <summary>
     /// GPU-accelerated screen capture using Desktop Duplication API
     /// Works with AMD, NVIDIA, and Intel GPUs
@@ -25,6 +33,15 @@ namespace ChessKit
         private static bool _gpuCaptureAvailable = false;
         private static readonly object _gpuLock = new object();
         private static DateTime _lastInitAttempt = DateTime.MinValue;
+        private static int _captureUnavailable;
+        private static long _captureFailureGeneration;
+        internal static bool IsCaptureUnavailable => Volatile.Read(ref _captureUnavailable) != 0;
+        internal static long CaptureFailureGeneration => Volatile.Read(ref _captureFailureGeneration);
+        private static void MarkCaptureAvailable()
+        {
+            if (Interlocked.Exchange(ref _captureUnavailable, 0) != 0)
+                DebugRuntime.WriteLine("[CAPTURE] desktop capture recovered; Auto Move requires manual re-enabling");
+        }
         private static Rectangle _duplicatedOutputBounds = Rectangle.Empty;
         private static readonly bool _forceGdiCapture =
             Environment.GetEnvironmentVariable("CHESSKIT_FORCE_GDI") is "1" or "true" or "TRUE";
@@ -40,6 +57,8 @@ namespace ChessKit
         private static int _regionDxgiFailures = 0;
         private static bool _regionDxgiBroken = false;
         private const int RegionDxgiMaxFailures = 3;
+        // GDI acquisition probes also update this cache without holding _gpuLock.
+        private static readonly object _regionCacheLock = new();
         private static Mat? _lastRegionMat;
         private static Rectangle _lastRegionMatRect = Rectangle.Empty;
         private static string _lastRegionCaptureBackend = "none";
@@ -115,7 +134,9 @@ namespace ChessKit
                 {
                     try
                     {
-                        return CaptureScreenGpu();
+                        var frame = CaptureScreenGpu();
+                        MarkCaptureAvailable();
+                        return frame;
                     }
                     catch (Exception ex)
                     {
@@ -150,9 +171,7 @@ namespace ChessKit
                 bounds = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
             }
 
-            var bmp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
-            using var g = Graphics.FromImage(bmp);
-            g.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size);
+            var bmp = CaptureGdiFrame(bounds, CopyScreenPixels);
             _lastRegionCaptureBackend = "GDI-Virtual";
             return bmp;
         }
@@ -184,7 +203,9 @@ namespace ChessKit
                     {
                         try
                         {
-                            return CaptureRegionDxgi(region);
+                            var frame = CaptureRegionDxgi(region);
+                            MarkCaptureAvailable();
+                            return frame;
                         }
                         catch (DxgiFrameTimeoutException)
                         {
@@ -239,6 +260,7 @@ namespace ChessKit
                         try
                         {
                             var mat = CaptureRegionDxgiMat(region);
+                            MarkCaptureAvailable();
                             CacheRegionMat(region, mat);
                             _lastRegionCaptureBackend = "DXGI-Mat";
                             return mat;
@@ -538,32 +560,53 @@ namespace ChessKit
 
         private static void CacheRegionMat(Rectangle region, Mat mat)
         {
-            try
+            lock (_regionCacheLock)
             {
-                _lastRegionMat?.Dispose();
-                _lastRegionMat = mat.Clone();
-                _lastRegionMatRect = region;
-            }
-            catch
-            {
-                _lastRegionMat?.Dispose();
-                _lastRegionMat = null;
-                _lastRegionMatRect = Rectangle.Empty;
+                try
+                {
+                    var copy = mat.Clone();
+                    var previous = _lastRegionMat;
+                    _lastRegionMat = copy;
+                    _lastRegionMatRect = region;
+                    previous?.Dispose();
+                }
+                catch
+                {
+                    ClearCachedRegionMat();
+                }
             }
         }
 
         private static bool TryCloneCachedRegionMat(Rectangle region, out Mat mat)
         {
-            if (_lastRegionMat != null
-                && !_lastRegionMat.Empty()
-                && _lastRegionMatRect == region)
+            lock (_regionCacheLock)
             {
-                mat = _lastRegionMat.Clone();
-                return true;
+                if (HasCachedRegionMatLocked(region))
+                {
+                    mat = _lastRegionMat!.Clone();
+                    return true;
+                }
             }
 
-            mat = new Mat();
+            mat = null!;
             return false;
+        }
+
+        private static bool HasCachedRegionMatLocked(Rectangle region)
+            => _lastRegionMat != null
+                && !_lastRegionMat.IsDisposed
+                && _lastRegionMatRect == region
+                && !_lastRegionMat.Empty();
+
+        private static void ClearCachedRegionMat()
+        {
+            lock (_regionCacheLock)
+            {
+                var previous = _lastRegionMat;
+                _lastRegionMat = null;
+                _lastRegionMatRect = Rectangle.Empty;
+                try { previous?.Dispose(); } catch { }
+            }
         }
 
         private static bool CanReuseCachedRegionFromFrameMetadata(
@@ -571,12 +614,15 @@ namespace ChessKit
             Rectangle localRegion,
             OutputDuplicateFrameInformation frameInfo)
         {
-            if (_lastRegionMat == null
-                || _lastRegionMat.Empty()
-                || _lastRegionMatRect != screenRegion
-                || frameInfo.TotalMetadataBufferSize <= 0)
+            if (frameInfo.TotalMetadataBufferSize <= 0)
             {
                 return false;
+            }
+
+            lock (_regionCacheLock)
+            {
+                if (!HasCachedRegionMatLocked(screenRegion))
+                    return false;
             }
 
             try
@@ -696,9 +742,7 @@ namespace ChessKit
             _regionStagingTexture = null;
             _regionStagingWidth = 0;
             _regionStagingHeight = 0;
-            try { _lastRegionMat?.Dispose(); } catch { }
-            _lastRegionMat = null;
-            _lastRegionMatRect = Rectangle.Empty;
+            ClearCachedRegionMat();
         }
 
         /// <summary>
@@ -788,10 +832,36 @@ namespace ChessKit
         private static Bitmap CaptureScreenGdi()
         {
             var bounds = Screen.PrimaryScreen!.Bounds;
-            var bmp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
-            using var g = Graphics.FromImage(bmp);
-            g.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size);
-            return bmp;
+            return CaptureGdiFrame(bounds, CopyScreenPixels);
+        }
+
+        private static void CopyScreenPixels(Graphics graphics, Rectangle region) =>
+            graphics.CopyFromScreen(region.Location, Point.Empty, region.Size);
+
+        // Never return a partially captured frame or abandon its native bitmap
+        // when desktop capture fails (for example during a display/session change).
+        internal static Bitmap CaptureGdiFrame(Rectangle region, Action<Graphics, Rectangle> copyPixels)
+        {
+            var bitmap = new Bitmap(region.Width, region.Height, PixelFormat.Format24bppRgb);
+            try
+            {
+                using var graphics = Graphics.FromImage(bitmap);
+                copyPixels(graphics, region);
+                MarkCaptureAvailable();
+                return bitmap;
+            }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                if (Interlocked.Exchange(ref _captureUnavailable, 1) == 0)
+                    Interlocked.Increment(ref _captureFailureGeneration);
+                bitmap.Dispose();
+                throw new ScreenCaptureUnavailableException(region, ex);
+            }
+            catch
+            {
+                bitmap.Dispose();
+                throw;
+            }
         }
 
         /// <summary>
@@ -812,10 +882,7 @@ namespace ChessKit
                 return new Bitmap(1, 1);
             }
 
-            var bmp = new Bitmap(region.Width, region.Height, PixelFormat.Format24bppRgb);
-            using var g = Graphics.FromImage(bmp);
-            g.CopyFromScreen(region.Location, Point.Empty, region.Size);
-            return bmp;
+            return CaptureGdiFrame(region, CopyScreenPixels);
         }
 
         /// <summary>

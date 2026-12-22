@@ -1967,23 +1967,25 @@ partial class Program
         if (detectedParts.Length < 3)
             return detectedFen;
 
-        if (string.IsNullOrWhiteSpace(previousFen))
+        bool openingPosition = IsFreshGameResetObservation(detectedFen);
+        if (string.IsNullOrWhiteSpace(previousFen) || openingPosition || IsAcceptedExternalBoardSwitchFen(detectedFen))
         {
-            detectedParts[2] = ValidateCastlingRights(detectedParts[0], detectedParts[2]);
-            return string.Join(" ", detectedParts);
-        }
-
-        if (IsFreshGameResetObservation(detectedFen) || IsAcceptedExternalBoardSwitchFen(detectedFen))
-        {
-            detectedParts[2] = ValidateCastlingRights(detectedParts[0], detectedParts[2]);
+            // A standard initial board or its first legal move establishes the
+            // opening rights. An arbitrary midgame screenshot cannot establish
+            // whether a king/rook has already moved and returned.
+            string initialRights = openingPosition ? "KQkq" : detectedParts[2];
+            detectedParts[2] = ValidateCastlingRights(detectedParts[0], initialRights);
             return string.Join(" ", detectedParts);
         }
 
         var previousParts = previousFen.Split(' ');
         string previousRights = previousParts.Length >= 3 ? previousParts[2] : "-";
-        string detectedRights = ValidateCastlingRights(detectedParts[0], detectedParts[2]);
-
-        detectedParts[2] = IntersectCastlingRights(previousRights, detectedRights);
+        // Vision supplies placement, not move history: its '-' is not evidence
+        // that castling rights were lost. Carry surviving confirmed rights
+        // forward, removing them when a king/rook leaves its home square or is
+        // captured. Rights never return merely because a piece returns home.
+        previousRights = ValidateCastlingRights(previousParts[0], previousRights);
+        detectedParts[2] = ValidateCastlingRights(detectedParts[0], previousRights);
         return string.Join(" ", detectedParts);
     }
 

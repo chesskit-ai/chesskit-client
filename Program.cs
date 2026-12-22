@@ -66,6 +66,7 @@ partial class Program
                 initialHotkeys.Normalize();
                 _settingsToolbarHidden = appSettings.SettingsToolbarHidden;
                 _evalDisplayMode = appSettings.EvalDisplayMode;
+                _moveDisplayMode = appSettings.MoveDisplayMode;
             }
             catch
             {
@@ -80,7 +81,10 @@ partial class Program
                 initialBindings: initialHotkeys,
                 isStartupComplete: () => _startupComplete,
                 getOverlay: () => _overlay,
-                log: Log);
+                log: LogAutoMove,
+                canUseAutoMoveKey: () => !_menuExpanded && !_obstructingUiActive &&
+                    _trackedHwnd != IntPtr.Zero && WindowTracker.GetForegroundWindow() == _trackedHwnd,
+                getAutoMoveContextVersion: GetAutoMoveKeyContextVersion);
             // The controller raises CommandTriggered once a key resolves to a
             // command and clears startup + dedup gating; the heavy action dispatcher
             // (touching analysis/arrows/tracking) stays in Program.
@@ -120,10 +124,12 @@ partial class Program
                 {
                     Application.EnableVisualStyles();
                     _overlay = new OverlayForm();
+                    _overlay.SetMoveDisplayMode(_moveDisplayMode);
                     _evalBar = new EvalBarForm();
                     _evalBar.SetDisplayMode(_evalDisplayMode);
                     _engineLines = new EngineLinesForm();
                     _settingsToolbar = new SettingsToolbarForm();
+                    _ = _settingsToolbar.Handle;
                     _hotkeyController!.CreateRegisteredListener();
                     _analysisBoardForm = new AnalysisBoardForm();
                     _gameAnalysisForm = new GameAnalysisForm();
@@ -192,6 +198,7 @@ partial class Program
                     }
 
                     _ = _overlay.Handle;
+                    InitializeAutoMove();
                     // Prove that the message pump has processed at least one
                     // queued callback before Main performs any synchronous
                     // Invoke calls during startup.
@@ -378,6 +385,8 @@ partial class Program
                 };
                 _evalDisplayMode = _settingsToolbar.GetEvalDisplayMode();
                 _evalBar?.SetDisplayMode(_evalDisplayMode);
+                _moveDisplayMode = _settingsToolbar.GetMoveDisplayMode();
+                _overlay?.SetMoveDisplayMode(_moveDisplayMode);
             }
 
             if (!File.Exists(initialEnginePath))
@@ -982,7 +991,7 @@ partial class Program
                             trackedWindowHealthyForBoardScan
                                 ? healthyVerifyCooldownElapsed
                                 : recoverySearchCooldownElapsed;
-                        bool needFullScan = !windowTrackHandledFrame && (
+                        bool needFullScan = ScreenCapture.IsCaptureUnavailable || !windowTrackHandledFrame && (
                             !acquisitionBackoffActive &&
                             (forceFullWindowReacquire
                                 || (_lastTrackedBox == null && fullScanCooldownElapsed)
@@ -999,7 +1008,7 @@ partial class Program
                         // Enter the detection-result branch if either scan
                         // ran. needFullScan covers periodic + recovery cases;
                         // cachedScanRan covers normal per-frame tracking.
-                        if (!windowTrackHandledFrame && (needFullScan || cachedScanRan))
+                        if ((ScreenCapture.IsCaptureUnavailable || !windowTrackHandledFrame) && (needFullScan || cachedScanRan))
                         {
                             Rect? boardRect = mouseFocusVerifyDue ? null : cachedScanResult;
                             bool rejectedAlternateBoardCandidate = false;
@@ -1010,7 +1019,7 @@ partial class Program
                                     ? _boardDetectionAcquireMinIntervalMs
                                     : null;
 
-                            if (!boardRect.HasValue && needFullScan)
+                            if ((!boardRect.HasValue || ScreenCapture.IsCaptureUnavailable) && needFullScan)
                             {
                                 if (mouseFocusVerifyDue)
                                     LogDiag("WINTRACK", "mouse focus verify forcing full board scan");
@@ -1669,11 +1678,20 @@ partial class Program
                                     {
                                         try
                                         {
+                                            string diffFen = _currentFEN;
+                                            long diffCaptureGeneration = ScreenCapture.CaptureFailureGeneration;
+                                            int diffRenderToken = Volatile.Read(ref _arrowRenderToken);
                                             boardDiff = _detector.EstimateBoardDiffFromSnapshot(_lastConfirmedBoardDiffSnapshot, boardView);
+                                            if (boardDiff != null)
+                                                _autoMoveBoardValidation.Observe(_trackedHwnd,
+                                                    new Rectangle(trackedBox.X, trackedBox.Y, trackedBox.Width, trackedBox.Height),
+                                                    diffFen, boardDiff.ChangedSquares, diffCaptureGeneration, diffRenderToken, Environment.TickCount64);
+                                            else _autoMoveBoardValidation.Reset();
                                         }
                                         catch (Exception ex) when (ex is OpenCVException || ex is ArgumentException || ex is InvalidOperationException || ex is AccessViolationException)
                                         {
                                             boardDiff = null;
+                                            _autoMoveBoardValidation.Reset();
                                             shouldRunFenDetection = true;
                                             LogDiag("DIFF", $"board diff failed; falling back to full FEN detection: {ex.GetType().Name}: {ex.Message}");
                                         }
@@ -2126,6 +2144,13 @@ partial class Program
                 catch (TaskCanceledException)
                 {
                     break;
+                }
+                catch (ScreenCaptureUnavailableException ex)
+                {
+                    HandleScreenCaptureUnavailable(ex);
+                    // No blank/stale frame is submitted to vision, and capture
+                    // recovery does not hammer an unavailable desktop at 60 Hz.
+                    await Task.Delay(250);
                 }
                 catch (Exception ex)
                 {

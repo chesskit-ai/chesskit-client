@@ -9,11 +9,23 @@ namespace ChessKit
         private readonly object _lock = new();
         private readonly List<Rectangle> _rects = new();
         private readonly List<MoveArrow> _arrows = new();
+        private MoveDisplayMode _moveDisplayMode = MoveDisplayMode.Arrows;
+        private const double PixelOpacity = 0.80;
+        private static readonly Color[] PixelColors =
+        {
+            Color.FromArgb(24, 60, 48),
+            Color.FromArgb(29, 43, 79),
+            Color.FromArgb(77, 30, 49),
+            Color.FromArgb(72, 54, 15),
+            Color.FromArgb(54, 30, 76),
+            Color.FromArgb(20, 56, 72)
+        };
         private CoachOverlayData? _coachOverlayData = null;
         private string _lastCoachSignature = "";
         private DateTime _hideAt = DateTime.MinValue;
         private readonly WinFormsTimer _timer;
         private Rectangle? _boardRect = null;
+        private Rectangle? _pixelBoardRect = null;
         private string _lastArrowSignature = "";
         private string _lastArrowGeometrySignature = "";
         private int _arrowGeneration = 0;
@@ -278,6 +290,7 @@ namespace ChessKit
         /// </summary>
         private (Rectangle? OldBoard, Rectangle NewBoard, bool SurfaceChanged) ApplyBoardScreenRect(Rectangle boardScreen)
         {
+            Rectangle pixelBoardScreen = boardScreen;
             boardScreen = NormalizeBoardScreenRect(boardScreen);
 
             var formBounds = GetOverlayScreenBounds();
@@ -293,14 +306,24 @@ namespace ChessKit
                 boardScreen.Y - formBounds.Y,
                 boardScreen.Width,
                 boardScreen.Height);
+            // Corner marks need the exact grid, not the inscribed square used
+            // by the arrow renderer. Small aspect differences can cross a cell edge.
+            var localPixelBoardRect = new Rectangle(
+                pixelBoardScreen.X - formBounds.X,
+                pixelBoardScreen.Y - formBounds.Y,
+                pixelBoardScreen.Width,
+                pixelBoardScreen.Height);
             Rectangle? oldBoard;
+            Rectangle newBoard;
             lock (_lock)
             {
-                oldBoard = _boardRect;
+                oldBoard = _moveDisplayMode == MoveDisplayMode.Pixels ? _pixelBoardRect ?? _boardRect : _boardRect;
                 _boardRect = localBoardRect;
+                _pixelBoardRect = localPixelBoardRect;
+                newBoard = _moveDisplayMode == MoveDisplayMode.Pixels ? localPixelBoardRect : localBoardRect;
             }
 
-            return (oldBoard, localBoardRect, surfaceChanged);
+            return (oldBoard, newBoard, surfaceChanged);
         }
 
         private static Rectangle NormalizeBoardScreenRect(Rectangle rect)
@@ -363,8 +386,34 @@ namespace ChessKit
             InvalidateBoardTransition(transition.OldBoard, transition.NewBoard, transition.SurfaceChanged);
         }
 
+        public void SetMoveDisplayMode(MoveDisplayMode mode)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(() => SetMoveDisplayMode(mode)));
+                return;
+            }
+
+            if (!Enum.IsDefined(mode))
+                mode = MoveDisplayMode.Arrows;
+
+            bool showingMoves;
+            lock (_lock)
+            {
+                if (_moveDisplayMode == mode)
+                    return;
+
+                _moveDisplayMode = mode;
+                showingMoves = _arrows.Count > 0 && _coachOverlayData == null && !_isFlashing;
+            }
+
+            if (showingMoves)
+                Opacity = mode == MoveDisplayMode.Pixels ? PixelOpacity : 0.30;
+            Invalidate();
+        }
+
         /// <summary>
-        /// Shows move arrows on the board with different strengths
+        /// Shows analyzed moves using the selected display style.
         /// </summary>
         public void ShowMoveArrows(Rectangle boardRect, List<MoveArrow> arrows, int generation, int durationMs = 5000)
         {
@@ -466,13 +515,22 @@ namespace ChessKit
                 }
             }
 
-            double targetOpacity = _freeWatermarkArmed && _freeInCooldown ? 1.0 : 0.30;
+            double targetOpacity = _freeWatermarkArmed && _freeInCooldown
+                ? 1.0
+                : _moveDisplayMode == MoveDisplayMode.Pixels ? PixelOpacity : 0.30;
             if (Math.Abs(Opacity - targetOpacity) > 0.001)
                 Opacity = targetOpacity;
+            bool wasVisible = Visible;
             if (!Visible) Show();
             if (!TopMost)
                 TopMost = true;
-            if (arrowGeometryChanged || transition.SurfaceChanged || transition.OldBoard != transition.NewBoard)
+            if (!wasVisible)
+            {
+                // A retained signature is not proof that a hidden/recreated
+                // layered surface still contains those pixels.
+                Invalidate();
+            }
+            else if (arrowGeometryChanged || transition.SurfaceChanged || transition.OldBoard != transition.NewBoard)
             {
                 InvalidateBoardTransition(transition.OldBoard, transition.NewBoard, transition.SurfaceChanged);
             }
@@ -488,7 +546,7 @@ namespace ChessKit
                 ArrowTimeline.Log(
                     "ARROW_PAINTED",
                     count: arrows.Count,
-                    extra: $"gen={generation} geomChanged={arrowGeometryChanged} sig={newGeometrySignature}");
+                    extra: $"gen={generation} mode={_moveDisplayMode} board={boardRect.X},{boardRect.Y},{boardRect.Width},{boardRect.Height} geomChanged={arrowGeometryChanged} sig={newGeometrySignature}");
             }
         }
 
@@ -732,6 +790,8 @@ namespace ChessKit
 
             List<Rectangle> rects;
             List<MoveArrow> arrows;
+            MoveDisplayMode moveDisplayMode;
+            Rectangle? pixelBoardRect;
             CoachOverlayData? coachOverlayData;
             bool isFlashing;
             bool flashVisible;
@@ -747,6 +807,8 @@ namespace ChessKit
             {
                 rects = new List<Rectangle>(_rects);
                 arrows = new List<MoveArrow>(_arrows);
+                moveDisplayMode = _moveDisplayMode;
+                pixelBoardRect = _pixelBoardRect;
                 coachOverlayData = _coachOverlayData;
                 isFlashing = _isFlashing;
                 flashVisible = _flashVisible;
@@ -807,12 +869,81 @@ namespace ChessKit
                     DrawCoachOverlay(e.Graphics, board, squareSize, coachOverlayData);
                 }
 
-                // Draw in reverse order so best move is on top
-                foreach (var arrow in arrows.OrderByDescending(a => a.Strength))
+                // None hides only the visuals; retained moves remain available to Auto Move.
+                if (moveDisplayMode == MoveDisplayMode.Pixels)
                 {
-                    DrawLichessStyleArrow(e.Graphics, arrow, arrows.Count, board, squareSize);
-                    DrawPromotionHint(e.Graphics, arrow, board, squareSize);
-                    TryDrawDepthBadge(e.Graphics, arrow, board, squareSize);
+                    DrawMovePixels(e.Graphics, pixelBoardRect ?? board, arrows);
+                }
+                else if (moveDisplayMode == MoveDisplayMode.Arrows)
+                {
+                    // Draw in reverse order so best move is on top.
+                    foreach (var arrow in arrows.OrderByDescending(a => a.Strength))
+                    {
+                        DrawLichessStyleArrow(e.Graphics, arrow, arrows.Count, board, squareSize);
+                        DrawPromotionHint(e.Graphics, arrow, board, squareSize);
+                        TryDrawDepthBadge(e.Graphics, arrow, board, squareSize);
+                    }
+                }
+            }
+        }
+
+        private static void DrawMovePixels(Graphics g, Rectangle board, IReadOnlyList<MoveArrow> moves)
+        {
+            if (board.Width < 80 || board.Height < 80)
+                return;
+
+            float squareWidth = board.Width / 8f;
+            float squareHeight = board.Height / 8f;
+            int inset = Math.Min(3, (int)Math.Min(squareWidth, squareHeight) / 10);
+            // Three pixels keep the destination's hollow centre distinguishable.
+            int size = Math.Min(3, (int)(Math.Min(squareWidth, squareHeight) - 2 * inset - 2) / 3);
+            var squareSlots = new Dictionary<(int Column, int Row), int>();
+            var state = g.Save();
+            try
+            {
+                g.SetClip(board, CombineMode.Intersect);
+                g.SmoothingMode = SmoothingMode.None;
+                // Use opaque fills: alpha fills would blend with the magenta color key.
+                // The layered window supplies transparency against the actual board.
+                foreach (var move in moves.OrderBy(m => m.Strength))
+                {
+                    int colorIndex = Math.Clamp(move.Strength - 1, 0, PixelColors.Length - 1);
+                    using var brush = new SolidBrush(PixelColors[colorIndex]);
+                    DrawSquare(move.FromFile, move.FromRank, move.IsFlipped, brush, isSource: true);
+                    DrawSquare(move.ToFile, move.ToRank, move.IsFlipped, brush, isSource: false);
+                }
+            }
+            finally
+            {
+                g.Restore(state);
+            }
+
+            void DrawSquare(int file, int rank, bool flipped, Brush brush, bool isSource)
+            {
+                if ((uint)file > 7 || (uint)rank > 7)
+                    return;
+
+                int column = flipped ? 7 - file : file;
+                int row = flipped ? rank : 7 - rank;
+                // A lone mark always has the same corner anchor, regardless of rank.
+                // Only shared squares need a compact two-column cluster.
+                squareSlots.TryGetValue((column, row), out int slot);
+                if (slot >= BuildLimits.MaxLines)
+                    return;
+                squareSlots[(column, row)] = slot + 1;
+                int right = (int)Math.Round(board.Left + (column + 1) * squareWidth);
+                int x = right - inset - size - slot % 2 * (size + 1);
+                int y = (int)Math.Round(board.Top + (row + 1) * squareHeight) - inset - size - slot / 2 * (size + 1);
+                if (isSource)
+                {
+                    g.FillRectangle(brush, x, y, size, size);
+                }
+                else
+                {
+                    g.FillRectangle(brush, x, y, size, 1);
+                    g.FillRectangle(brush, x, y + size - 1, size, 1);
+                    g.FillRectangle(brush, x, y + 1, 1, size - 2);
+                    g.FillRectangle(brush, x + size - 1, y + 1, 1, size - 2);
                 }
             }
         }
