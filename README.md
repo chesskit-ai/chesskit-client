@@ -13,7 +13,7 @@ Screen-vision board recognition · a click-through overlay · any UCI engine · 
 
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-555)
-[![Release](https://img.shields.io/badge/release-v1.1.5-007ec6)](https://github.com/chesskit-ai/chesskit-client/releases/latest)
+[![Release](https://img.shields.io/badge/release-v1.1.6-007ec6)](https://github.com/chesskit-ai/chesskit-client/releases/latest)
 ![Portable](https://img.shields.io/badge/install-none%20·%20portable-success)
 
 [Download](https://github.com/chesskit-ai/chesskit-client/releases/latest) · [chesskit.ai](https://chesskit.ai)
@@ -45,12 +45,11 @@ Typical end-to-end latency from a detected move to arrows on screen is **well un
 
 ## Features
 
-### Source preview: move controls
+### Move controls in 1.1.6
 
-The source branch includes changes not yet in the 1.1.5 download. The toolbar
-switches between arrows, corner markers and no move overlay. Auto Move starts
-off. Only enable it for your own practice boards or environments where you have
-permission to use automated moves. Do not use it against other players.
+Choose arrows, Pixel mode (corner markers), or no move overlay in the toolbar.
+Auto Move starts off. Only enable it for your own practice boards or environments
+where you have permission to use automated moves. Do not use it against other players.
 
 - **Full Auto** follows the bottom side of the board.
 - **Semi Auto** uses your chosen key for the side to move.
