@@ -13,7 +13,7 @@ Screen-vision board recognition · a click-through overlay · any UCI engine · 
 
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-555)
-[![Release](https://img.shields.io/badge/release-v1.1.6-007ec6)](https://github.com/chesskit-ai/chesskit-client/releases/latest)
+[![Release](https://img.shields.io/badge/release-v1.2.0-007ec6)](https://github.com/chesskit-ai/chesskit-client/releases/latest)
 ![Portable](https://img.shields.io/badge/install-none%20·%20portable-success)
 
 [Download](https://github.com/chesskit-ai/chesskit-client/releases/latest) · [chesskit.ai](https://chesskit.ai)
@@ -24,7 +24,7 @@ Screen-vision board recognition · a click-through overlay · any UCI engine · 
 
 ChessKit watches a chessboard rendered in **any window on your screen** — a website, a stream, a PDF, a game client — recognizes the position with computer vision, and paints the best moves as arrows and an evaluation bar in a **transparent, click-through overlay** locked to the board, live, as you play. There is no browser extension, no integration, and no API into the host app: it reads the screen.
 
-It also ships a complete standalone suite — a full analysis board, engine-vs-engine matches, and full-game review.
+Open **Studio** to explore variations, play against a computer, or review a game. The Windows package includes Stockfish 19, its source, and its license.
 
 This repository is the **client**. The board-recognition model and the primary engine run as hosted services; the client authorizes against them with a **hardware-bound license** (your machine's hardware ID *is* the identity — there's no username/password account). Any local UCI engine can drive offline analysis with no connection at all.
 
@@ -39,15 +39,24 @@ The hot path runs locally at 30–60 fps; only the parts that need it touch the 
 3. **Analyze** — the position is evaluated by the hosted engine *or* your own local UCI engine, with a principal-variation cache and speculative prefetch that keep arrows instant even in bullet. — `UCIEngine`, `RemoteEngineClient`
 4. **Render** — best-move arrows and the evaluation bar are drawn in a layered, **click-through** overlay pinned to the board — you keep playing underneath it. — `OverlayForm`, `EvalBarForm`
 
-Typical end-to-end latency from a detected move to arrows on screen is **well under 100 ms**.
+Latency varies with search depth, hardware and the connection to the hosted services.
 
 ---
 
 ## Features
 
-### Move controls in 1.1.6
+### New in 1.2.0
 
-Choose arrows, Pixel mode (corner markers), or no move overlay in the toolbar.
+- **Studio:** import and export PGN variations, study opening theory, and compare plans in guided scans.
+- **Play against computer:** choose a local or eligible cloud engine, set a supported UCI strength target, and practice with configurable clocks, premoves and promotion choices. Engine targets are not online ratings.
+- **Review and training:** compare both sides by phase, revisit mistakes, and build training positions from imported games. Rating estimates are approximate, not official ratings.
+- **Settings:** customize the toolbar, overlays, event sounds and low-clock warning. Manage local CPU budgets and screen-capture pacing independently of cloud limits.
+
+**Upgrading from 1.1.6:** Close ChessKit and back up your portable folder. Extract the complete Windows ZIP into that folder, replacing the packaged files. The archive has no user settings. Keep the engines directory and any custom engines. For a fresh install, extract to a new folder. Do not copy just the executable.
+
+### Practice controls
+
+Choose arrows, Pixel mode (corner markers), or no move overlay in settings.
 Auto Move starts off. Only enable it for your own practice boards or environments
 where you have permission to use automated moves. Do not use it against other players.
 

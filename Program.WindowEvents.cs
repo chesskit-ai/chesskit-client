@@ -120,6 +120,7 @@ partial class Program
             return;
 
         Rectangle fallbackAnchor = GetToolbarFallbackAnchorRect();
+        _hasLastToolbarPosition = false;
         _settingsToolbar.SetBoardVisible(true);
         _settingsToolbar.UpdatePosition(fallbackAnchor);
     }
@@ -141,7 +142,8 @@ partial class Program
         {
             Rect r = _lastTrackedBox.Value;
             _settingsToolbar.SetBoardVisible(true);
-            _settingsToolbar.UpdatePosition(new Rectangle(r.X, r.Y, r.Width, r.Height));
+            _hasLastToolbarPosition = false;
+            UpdateTrackedSurfaceGeometry(r);
             return;
         }
 
@@ -249,6 +251,7 @@ partial class Program
         bool boardPositionChanged = !string.IsNullOrEmpty(_currentFEN) && oldPos != newPos;
         bool acceptedExternalBoardSwitch = IsAcceptedExternalBoardSwitchFen(confirmedFen);
         bool turnStateAuthoritativeFromTransition = false;
+        char? legalNextSide = null;
 
         if (boardPositionChanged)
         {
@@ -274,6 +277,15 @@ partial class Program
             LegalTurnTransition? legalTurnTransition = TryDetermineExternalTurnTransitionByLegalPath(_currentFEN, confirmedFen, legalTransitionMaxPlies);
             MarkApplyStep("legal transition lookup");
             char? legalTransitionMover = legalTurnTransition?.LastMover;
+            if (legalTurnTransition != null && !isAnalysisBoardSource && !isFreshGameStart && !acceptedExternalBoardSwitch)
+            {
+                // A legal reverse move from the opposite side can also be a
+                // takeback. Only override saved history for a forward path.
+                char first = legalTurnTransition.PlyCount % 2 == 1
+                    ? legalTurnTransition.LastMover : legalTurnTransition.SideToMoveAfter;
+                if (first == _inferredSideToMove)
+                    legalNextSide = legalTurnTransition.SideToMoveAfter;
+            }
             char? strictDetectedMover = legalTransitionMover ?? DetectWhoMoved(_currentFEN, confirmedFen);
             if (suppressRecentStateRestore &&
                 !isFreshGameStart &&
@@ -512,6 +524,8 @@ partial class Program
                 }
             }
 
+            PlayAudio.ArmOverlay(legalNextSide.HasValue && !_menuExpanded && !_obstructingUiActive &&
+                _moveDisplayMode!=MoveDisplayMode.None ? newPos : null, _trackedHwnd);
             RecordExternalConfirmedMoveForBlitzAuto(
                 isFreshGameStart,
                 legalTurnTransition,
@@ -524,6 +538,8 @@ partial class Program
         }
 
         _currentFEN = confirmedFen;
+        if (!isAnalysisBoardSource && _externalOrientationLockedForCurrentGame && !IsActiveAnalysisBoardFen(confirmedFen))
+            RememberExternalOrientation(confirmedFen, _externalBoardDetectedFlipped);
         string positionSource = isAnalysisBoardSource || IsActiveAnalysisBoardFen(confirmedFen)
             ? "analysis_board"
             : "external_board";
@@ -550,13 +566,25 @@ partial class Program
             {
                 UpdateInferredSideToMoveForExternalBoard(confirmedFen);
             }
+            if (legalNextSide.HasValue && _inferredSideToMove != legalNextSide.Value)
+            {
+                ArrowTimeline.Log("TURN_CORRECTED", fen: confirmedFen, reason: "legal path over placement history",
+                    extra: $"side={legalNextSide.Value}");
+                _inferredSideToMove = legalNextSide.Value;
+                _waitingForOpponentMove = !_analysisBothEnabled && _inferredSideToMove != _userColor;
+                _lastUserMoveFEN = _waitingForOpponentMove ? confirmedFen : "";
+            }
+            ResetTurnHintProbes(legalNextSide.HasValue ? confirmedFen : "");
             TryApplyStaticLastMoveHighlightTurnHint(confirmedFen, confirmedBoardSnapshot);
         }
         MarkApplyStep("turn inference/static highlight");
         _lastConfirmedFenForTiming = confirmedFen;
         _lastConfirmedFenAtUtc = DateTime.UtcNow;
+        _selectedSource = null;
+        ReleaseConfirmedBoardHold();
         _lastExternalAnalysisFenHeartbeatUtc = DateTime.MinValue;
-        ArrowTimeline.Log("FEN_CONFIRMED", fen: confirmedFen, extra: $"waiting={_waitingForOpponentMove} side={_inferredSideToMove}");
+        ArrowTimeline.Log("FEN_CONFIRMED", fen: confirmedFen, stage: logPrefix,
+            extra: $"waiting={_waitingForOpponentMove} side={_inferredSideToMove} legal={legalNextSide} flipped={_externalBoardDetectedFlipped}");
 
         // === LATENCY DIAG: log T1-T0 (detection ? FEN confirm) ===
         // This is "how long from we-saw-something-change to we-know-the-new-position".
@@ -581,8 +609,6 @@ partial class Program
             ResetConfirmedBoardSnapshot();
         }
         MarkApplyStep("confirmed snapshot update");
-
-        _externalRawBoardChangeSettleUntilUtc = DateTime.MinValue;
 
         if (beginNoiseGuard)
         {
@@ -954,122 +980,74 @@ partial class Program
 
     private static bool IsOrientationPromptDismissed(string boardPosition)
     {
-        if (_dismissedOrientationPrompts.Contains(boardPosition))
+        lock (_orientationSync)
         {
+            if (!_dismissedOrientationPrompts.Contains(boardPosition)) return false;
             TouchLruEntry(boardPosition, _dismissedOrientationPromptNodes, _dismissedOrientationPromptOrder);
             return true;
         }
-
-        return false;
     }
 
     private static void RememberDismissedOrientationPrompt(string boardPosition)
     {
-        if (string.IsNullOrWhiteSpace(boardPosition))
-            return;
-
-        _dismissedOrientationPrompts.Add(boardPosition);
-        AddOrUpdateLruEntry(
-            boardPosition,
-            _dismissedOrientationPromptNodes,
-            _dismissedOrientationPromptOrder,
-            DismissedOrientationPromptLimit,
-            evicted => _dismissedOrientationPrompts.Remove(evicted));
+        if (string.IsNullOrWhiteSpace(boardPosition)) return;
+        lock (_orientationSync)
+        {
+            _dismissedOrientationPrompts.Add(boardPosition);
+            AddOrUpdateLruEntry(
+                boardPosition, _dismissedOrientationPromptNodes, _dismissedOrientationPromptOrder,
+                DismissedOrientationPromptLimit, evicted => _dismissedOrientationPrompts.Remove(evicted));
+        }
     }
 
     private static void RemoveDismissedOrientationPrompt(string boardPosition)
     {
-        if (string.IsNullOrWhiteSpace(boardPosition))
-            return;
-
-        _dismissedOrientationPrompts.Remove(boardPosition);
-        if (_dismissedOrientationPromptNodes.TryGetValue(boardPosition, out LinkedListNode<string>? node))
+        lock (_orientationSync)
         {
-            _dismissedOrientationPromptNodes.Remove(boardPosition);
-            if (node?.List == _dismissedOrientationPromptOrder)
-            {
+            _dismissedOrientationPrompts.Remove(boardPosition);
+            if (_dismissedOrientationPromptNodes.Remove(boardPosition, out var node))
                 _dismissedOrientationPromptOrder.Remove(node);
-            }
         }
     }
 
     private static void RememberManualOrientationOverride(string boardPosition, bool flipped)
     {
-        if (string.IsNullOrWhiteSpace(boardPosition))
-            return;
-
-        void remember(string key, bool value)
+        if (string.IsNullOrWhiteSpace(boardPosition)) return;
+        void Remember(string key)
         {
-            _manualOrientationOverrides[key] = value;
+            _manualOrientationOverrides[key] = flipped;
             AddOrUpdateLruEntry(
-                key,
-                _manualOrientationOverrideNodes,
-                _manualOrientationOverrideOrder,
-                ManualOrientationOverrideLimit,
-                evicted => _manualOrientationOverrides.Remove(evicted));
+                key, _manualOrientationOverrideNodes, _manualOrientationOverrideOrder,
+                ManualOrientationOverrideLimit, evicted => _manualOrientationOverrides.Remove(evicted));
         }
 
-        remember(boardPosition, flipped);
-
-        string rotatedBoardPosition = Rotate180(boardPosition);
-        if (!string.Equals(rotatedBoardPosition, boardPosition, StringComparison.Ordinal))
+        // Raw screen reads and canonical analysis positions use opposite keys on a flipped board.
+        lock (_orientationSync)
         {
-            // The prompt answer describes the display orientation on screen,
-            // not a transform local to one raw board string. The same physical
-            // board may later be observed as the 180-rotated raw position, but
-            // the user's chosen on-screen pawn direction is still the same.
-            remember(rotatedBoardPosition, flipped);
+            Remember(boardPosition);
+            Remember(Rotate180(boardPosition));
         }
     }
 
     private static bool TryGetManualOrientationOverride(string boardPosition, out bool flipped)
     {
-        if (_manualOrientationOverrides.TryGetValue(boardPosition, out flipped))
+        lock (_orientationSync)
         {
+            if (!_manualOrientationOverrides.TryGetValue(boardPosition, out flipped)) return false;
             TouchLruEntry(boardPosition, _manualOrientationOverrideNodes, _manualOrientationOverrideOrder);
             return true;
         }
-
-        return false;
     }
 
-    private static void RememberRecentOrientationDecision(bool flipped, bool isAnalysisBoard, char referenceColor)
+    private static bool TryGetRecentAnalysisOrientation(string boardPosition, char referenceColor, out bool flipped)
     {
-        _recentOrientationDecisionFlipped = flipped;
-        _recentOrientationDecisionIsAnalysisBoard = isAnalysisBoard;
-        _recentOrientationDecisionReferenceColor = referenceColor;
-        _recentOrientationDecisionUntilUtc = DateTime.UtcNow.AddMilliseconds(RecentOrientationDecisionWindowMs);
-    }
-
-    private static bool TryGetRecentOrientationDecision(string boardPosition, bool isAnalysisBoard, char referenceColor, out bool flipped)
-    {
-        flipped = false;
-
-        if (string.IsNullOrWhiteSpace(boardPosition) || !IsSparseExternalBoardPosition(boardPosition))
-            return false;
-
-        if (_recentOrientationDecisionUntilUtc == DateTime.MinValue || DateTime.UtcNow > _recentOrientationDecisionUntilUtc)
-            return false;
-
-        if (_recentOrientationDecisionIsAnalysisBoard != isAnalysisBoard)
-            return false;
-
-        if (_recentOrientationDecisionReferenceColor != referenceColor)
-            return false;
-
-        flipped = _recentOrientationDecisionFlipped;
-        return true;
-    }
-
-    private static bool IsAwaitingOrientationDecision(string boardPosition, bool isAnalysisBoard)
-    {
-        if (!_orientationPromptVisible || _pendingOrientationPromptIsAnalysisBoard != isAnalysisBoard)
-            return false;
-
-        if (!string.IsNullOrWhiteSpace(boardPosition))
-            _pendingOrientationPromptObservedBoards.Add(boardPosition);
-
-        return !string.IsNullOrWhiteSpace(_pendingOrientationPromptBoardPosition);
+        lock (_orientationSync)
+        {
+            flipped = _recentOrientationDecisionFlipped;
+            return DateTime.UtcNow < _recentOrientationDecisionUntilUtc &&
+                _recentOrientationDecisionReferenceColor == referenceColor &&
+                IsSparseExternalBoardPosition(boardPosition);
+        }
     }
 
     private static bool CanPromptForOrientation(string boardPosition, bool isAnalysisBoard)
@@ -1092,7 +1070,7 @@ partial class Program
         if (IsOrientationPromptDismissed(boardPosition))
             return false;
 
-        if (IsAwaitingOrientationDecision(boardPosition, isAnalysisBoard))
+        if (_orientationPromptVisible)
             return false;
 
         return true;
@@ -1108,9 +1086,8 @@ partial class Program
             if (!_analysisBoardWindowScreenRect.IsEmpty)
                 return _analysisBoardWindowScreenRect;
         }
-        else if (_lastTrackedBox.HasValue)
+        else if (_lastTrackedBox is Rect tracked)
         {
-            Rect tracked = _lastTrackedBox.Value;
             return new Rectangle(tracked.X, tracked.Y, tracked.Width, tracked.Height);
         }
 
@@ -1134,32 +1111,21 @@ partial class Program
 
     private static void RequestOrientationPrompt(string boardPosition, char referenceColor, bool isAnalysisBoard)
     {
-        if (!CanPromptForOrientation(boardPosition, isAnalysisBoard))
-            return;
-
-        _pendingOrientationPromptBoardPosition = boardPosition;
-        _pendingOrientationPromptReferenceColor = referenceColor;
-        _orientationPromptVisible = true;
-        _pendingOrientationPromptIsAnalysisBoard = isAnalysisBoard;
-        _pendingOrientationPromptObservedBoards.Clear();
-        _pendingOrientationPromptObservedBoards.Add(boardPosition);
+        lock (_orientationSync)
+        {
+            if (!CanPromptForOrientation(boardPosition, isAnalysisBoard) ||
+                _manualOrientationOverrides.ContainsKey(boardPosition))
+                return;
+            _pendingOrientationPromptBoardPosition = boardPosition;
+            _pendingOrientationPromptReferenceColor = referenceColor;
+            _pendingOrientationPromptIsAnalysisBoard = isAnalysisBoard;
+            _orientationPromptVisible = true;
+        }
 
         _currentMoveArrows = null;
         _lastAnalysisVariations = null;
         _lastArrowSourceFEN = "";
-        if (_overlay != null)
-        {
-            int generation = Interlocked.Increment(ref _arrowDisplayGeneration);
-            _overlay.BeginInvoke(new Action(() =>
-            {
-                _overlay.HideArrows(generation, preserveFreeLimitWatermark: false);
-                _showingMoves = false;
-            }));
-        }
-        else
-        {
-            _showingMoves = false;
-        }
+        ClearExternalArrows(reason: "orientation prompt");
         CancelPendingAnalysis("orientation prompt");
         if (isAnalysisBoard)
             _analysisBoardController!.SetAnalysisBoardAnalysisStatus("Choose which way the selected pawns move.");
@@ -1167,38 +1133,39 @@ partial class Program
         TraceBoard($"prompt requested board={boardPosition} color={(referenceColor == 'b' ? "black" : "white")} source={(isAnalysisBoard ? "analysis" : "external")}");
         SetObstructingUiActive(true);
 
-        if (_orientationPromptHost != null)
-        {
-            Rectangle? anchorRect = GetOrientationPromptAnchorRect(isAnalysisBoard);
-            TraceBoard($"prompt anchor={(anchorRect.HasValue ? anchorRect.Value.ToString() : "null")} source={(isAnalysisBoard ? "analysis" : "external")}");
-            _orientationPromptHost.ShowPrompt(referenceColor, anchorRect);
-        }
+        Rectangle? anchorRect = GetOrientationPromptAnchorRect(isAnalysisBoard);
+        TraceBoard($"prompt anchor={(anchorRect.HasValue ? anchorRect.Value.ToString() : "null")} source={(isAnalysisBoard ? "analysis" : "external")}");
+        if (_orientationPromptHost?.TryShowPrompt(referenceColor, anchorRect) != true)
+            OnOrientationPromptDismissed();
     }
 
     private static void OnOrientationPromptDirectionChosen(bool pawnsMoveUp)
     {
-        string boardPosition = _pendingOrientationPromptBoardPosition;
-        char referenceColor = _pendingOrientationPromptReferenceColor;
-        bool isAnalysisBoard = _pendingOrientationPromptIsAnalysisBoard;
-
-        if (string.IsNullOrWhiteSpace(boardPosition))
-            return;
-
-        bool flipped = referenceColor == 'w' ? !pawnsMoveUp : pawnsMoveUp;
-        RememberRecentOrientationDecision(flipped, isAnalysisBoard, referenceColor);
-        foreach (string observedBoardPosition in _pendingOrientationPromptObservedBoards.ToArray())
+        string boardPosition;
+        char referenceColor;
+        bool isAnalysisBoard, flipped;
+        lock (_orientationSync)
         {
-            RememberManualOrientationOverride(observedBoardPosition, flipped);
-            RemoveDismissedOrientationPrompt(observedBoardPosition);
+            if (!_orientationPromptVisible) return;
+            boardPosition = _pendingOrientationPromptBoardPosition;
+            referenceColor = _pendingOrientationPromptReferenceColor;
+            isAnalysisBoard = _pendingOrientationPromptIsAnalysisBoard;
+            flipped = referenceColor == 'w' ? !pawnsMoveUp : pawnsMoveUp;
+            if (isAnalysisBoard)
+            {
+                _recentOrientationDecisionFlipped = flipped;
+                _recentOrientationDecisionReferenceColor = referenceColor;
+                _recentOrientationDecisionUntilUtc = DateTime.UtcNow.AddMilliseconds(RecentOrientationDecisionWindowMs);
+            }
+            else
+            {
+                RememberExternalOrientation(flipped ? Rotate180(boardPosition) : boardPosition, flipped);
+            }
+            RememberManualOrientationOverride(boardPosition, flipped);
+            RemoveDismissedOrientationPrompt(boardPosition);
+            _pendingOrientationPromptBoardPosition = "";
+            _orientationPromptVisible = false;
         }
-
-        RememberManualOrientationOverride(boardPosition, flipped);
-        RemoveDismissedOrientationPrompt(boardPosition);
-        _orientationPromptVisible = false;
-        _pendingOrientationPromptBoardPosition = "";
-        _pendingOrientationPromptReferenceColor = 'w';
-        _pendingOrientationPromptIsAnalysisBoard = false;
-        _pendingOrientationPromptObservedBoards.Clear();
         if (!isAnalysisBoard)
         {
             PinExternalBoardOrientation(flipped, "orientation prompt choice");
@@ -1243,25 +1210,20 @@ partial class Program
 
     private static void OnOrientationPromptDismissed()
     {
-        foreach (string observedBoardPosition in _pendingOrientationPromptObservedBoards.ToArray())
+        bool analysisBoard;
+        lock (_orientationSync)
         {
-            RememberDismissedOrientationPrompt(observedBoardPosition);
-        }
-
-        if (!string.IsNullOrWhiteSpace(_pendingOrientationPromptBoardPosition))
-        {
+            if (!_orientationPromptVisible) return;
+            analysisBoard = _pendingOrientationPromptIsAnalysisBoard;
             RememberDismissedOrientationPrompt(_pendingOrientationPromptBoardPosition);
-            TraceBoard($"prompt dismissed board={_pendingOrientationPromptBoardPosition}");
+            _pendingOrientationPromptBoardPosition = "";
+            _orientationPromptVisible = false;
         }
 
-        if (_pendingOrientationPromptIsAnalysisBoard)
+        if (analysisBoard)
             _analysisBoardController!.SetAnalysisBoardAnalysisStatus("Orientation unresolved. Choose Flip if needed.");
 
-        _orientationPromptVisible = false;
-        _pendingOrientationPromptBoardPosition = "";
-        _pendingOrientationPromptReferenceColor = 'w';
-        _pendingOrientationPromptIsAnalysisBoard = false;
-        _pendingOrientationPromptObservedBoards.Clear();
+        _orientationPromptHost?.Hide();
         SetObstructingUiActive(false);
         CancelPendingAnalysis("orientation dismissed");
     }
@@ -1305,12 +1267,65 @@ partial class Program
         return now < _orientationCoordGraceUntilUtc;
     }
 
+    // Keep a confirmed canonical position per window (per tile in a grid).
+    // No images or time-based guesses: a different puzzle must earn its own answer.
+    private sealed record OrientationAnchor(IntPtr Window, Rect? Tile, string Fen, bool Flipped);
+    private static readonly List<OrientationAnchor> _orientationAnchors = new();
+
+    private static bool MatchesOrientationAnchor(OrientationAnchor entry)
+    {
+        if (entry.Window != _trackedHwnd || entry.Tile.HasValue != GridActive) return false;
+        if (entry.Tile is not Rect tile) return true;
+        var current = _boardOffsetInWindow;
+        return Math.Abs(tile.X - current.X) < tile.Width / 3 &&
+            Math.Abs(tile.Y - current.Y) < tile.Height / 3;
+    }
+
+    private static void RememberExternalOrientation(string canonicalFen, bool flipped)
+    {
+        if (_trackedHwnd == IntPtr.Zero || string.IsNullOrWhiteSpace(canonicalFen)) return;
+        if (!canonicalFen.Contains(' ')) canonicalFen += " w - - 0 1";
+        lock (_orientationSync)
+        {
+            _orientationAnchors.RemoveAll(MatchesOrientationAnchor);
+            _orientationAnchors.Add(new(_trackedHwnd, GridActive ? _boardOffsetInWindow : null, canonicalFen, flipped));
+            if (_orientationAnchors.Count > 32) _orientationAnchors.RemoveAt(0);
+        }
+    }
+
+    private static bool TryResumeExternalOrientation(string rawBoard, out bool flipped)
+    {
+        flipped = false;
+        if (_trackedHwnd == IntPtr.Zero || !IsSparseExternalBoardPosition(rawBoard)) return false;
+        OrientationAnchor? anchor;
+        lock (_orientationSync) anchor = _orientationAnchors.FindLast(MatchesOrientationAnchor);
+        if (anchor == null) return false;
+        string target = anchor.Flipped ? Rotate180(rawBoard) : rawBoard;
+        string previous = GetBoardPosition(anchor.Fen);
+        if (previous != target)
+        {
+            // Only pay for a bridge on reacquisition, not on the locked per-frame path.
+            if (CountChangedBoardSquares(previous, target) is < 2 or > 8) return false;
+            char first = GetSideToMove(anchor.Fen) ?? 'w';
+            char other = first == 'w' ? 'b' : 'w';
+            if (TryFindLegalTurnPath(anchor.Fen, target, first, 2) == null &&
+                TryFindLegalTurnPath(anchor.Fen, target, other, 2) == null) return false;
+        }
+        lock (_orientationSync)
+        {
+            if (!MatchesOrientationAnchor(anchor) || !_orientationAnchors.Contains(anchor)) return false;
+        }
+        flipped = anchor.Flipped;
+        return true;
+    }
+
     private static bool TryResolveOrientationDecision(
         string fen,
         bool isAnalysisBoard,
         char referenceColor,
         out bool? detectedBoardFlipped,
-        out bool authoritativeDecision)
+        out bool authoritativeDecision,
+        bool rawObservation = false)
     {
         detectedBoardFlipped = null;
         authoritativeDecision = false;
@@ -1324,8 +1339,7 @@ partial class Program
         // an orientation decision on one, and above all never PROMPT on one:
         // the junk read fades on the next frame but the modal stays, asking the
         // user about a position that never existed. Defer with no opinion.
-        if (!isAnalysisBoard &&
-            (boardPosition.IndexOf('K') < 0 || boardPosition.IndexOf('k') < 0))
+        if (!isAnalysisBoard && !UCIEngine.IsFenStructurallySane(boardPosition, out _))
         {
             return true;
         }
@@ -1371,6 +1385,31 @@ partial class Program
             return true;
         }
 
+        if (rawObservation && !isAnalysisBoard && TryResumeExternalOrientation(boardPosition, out bool resumed))
+        {
+            detectedBoardFlipped = resumed;
+            authoritativeDecision = true;
+            TraceBoard($"orientation resumed by legal continuity flipped={resumed}");
+            return true;
+        }
+
+        if (!BoardPositionHasAnyPawn(boardPosition))
+        {
+            // Without pawns a 180-degree transform preserves move geometry.
+            // Keep the existing projection; don't invent a permanent lock.
+            detectedBoardFlipped = isAnalysisBoard ? _analysisBoardIsFlipped : _externalBoardDetectedFlipped;
+            return true;
+        }
+
+        // A detector FEN doesn't establish whose turn it is. One checked king
+        // is possible for either orientation; two checked kings never are.
+        if (!isAnalysisBoard && IsSparseExternalBoardPosition(boardPosition) &&
+            TryInferOrientationFromChecks(boardPosition) is bool legalFlip)
+        {
+            detectedBoardFlipped = legalFlip;
+            return true;
+        }
+
         // Structural pawn ordering is strong when available, but it remains a
         // heuristic and therefore belongs below explicit choices and the
         // coordinate-landmark oracle.
@@ -1381,15 +1420,6 @@ partial class Program
             TraceBoard(
                 $"orientation pawn-file invariant board={boardPosition} flipped={structuralFlipped} " +
                 $"standardPawnFiles={standardPawnFileConflicts} flippedPawnFiles={flippedPawnFileConflicts} source=external");
-            return true;
-        }
-
-        if (!isAnalysisBoard && TryGetRecentOrientationDecision(boardPosition, isAnalysisBoard, referenceColor, out bool recentFlippedEarly))
-        {
-            detectedBoardFlipped = recentFlippedEarly;
-            TraceBoard(
-                $"orientation recent-carry board={boardPosition} flipped={recentFlippedEarly} color={(referenceColor == 'b' ? "black" : "white")} " +
-                $"source=external");
             return true;
         }
 
@@ -1430,15 +1460,6 @@ partial class Program
             return true;
         }
 
-        if (ShouldPromptForSparseExternalOrientation(boardPosition, isAnalysisBoard, referenceColor) &&
-            CanPromptForOrientation(boardPosition, isAnalysisBoard))
-        {
-            if (ShouldDeferOrientationPromptForCoordGrace(boardPosition, isAnalysisBoard))
-                return false; // defer without the modal; fen reads keep flowing
-            RequestOrientationPrompt(boardPosition, referenceColor, isAnalysisBoard);
-            return false;
-        }
-
         OrientationAssessment? assessment = AssessExternalBoardOrientation(fen);
         bool? inferredFlip = TryInferExternalBoardFlipped(fen, assessment);
         if (assessment != null)
@@ -1449,13 +1470,16 @@ partial class Program
                 $"source={(isAnalysisBoard ? "analysis" : "external")}");
         }
 
-        if (inferredFlip.HasValue)
+        // A king's location alone is poor evidence in a pawn ending. Require
+        // corroboration from both armies before skipping a sparse-board prompt.
+        if (inferredFlip.HasValue && (isAnalysisBoard || !IsSparseExternalBoardPosition(boardPosition) ||
+            (boardPosition.Contains('P') && boardPosition.Contains('p') && assessment!.AbsoluteScoreDelta >= 80)))
         {
             detectedBoardFlipped = inferredFlip.Value;
             return true;
         }
 
-        if (TryGetRecentOrientationDecision(boardPosition, isAnalysisBoard, referenceColor, out bool recentFlipped))
+        if (isAnalysisBoard && TryGetRecentAnalysisOrientation(boardPosition, referenceColor, out bool recentFlipped))
         {
             detectedBoardFlipped = recentFlipped;
             TraceBoard(
@@ -1494,7 +1518,8 @@ partial class Program
                 isAnalysisBoard: false,
                 GetOrientationPromptReferenceColor(fen),
                 out detectedBoardFlipped,
-                out authoritativeOrientation))
+                out authoritativeOrientation,
+                rawObservation: true))
         {
             return fen;
         }
@@ -1573,6 +1598,19 @@ partial class Program
         return null;
     }
 
+    private static bool? TryInferOrientationFromChecks(string placement)
+    {
+        static bool? BothChecked(string board)
+        {
+            if (!Chess.ChessBoard.TryLoadFromFen(board + " w - - 0 1", out var state, Chess.AutoEndgameRules.All))
+                return null;
+            return state.WhiteKingChecked && state.BlackKingChecked;
+        }
+        bool? standard = BothChecked(placement);
+        bool? flipped = BothChecked(Rotate180(placement));
+        return standard.HasValue && flipped.HasValue && standard != flipped ? standard : null;
+    }
+
     private static bool? TryInferExternalBoardFlippedFromOpposingPawnFiles(
         string boardPosition,
         out int standardConflicts,
@@ -1583,7 +1621,19 @@ partial class Program
         flippedConflicts = CountOpposingPawnFileOrderConflicts(rotatedBoardPosition);
 
         if (standardConflicts == flippedConflicts)
-            return null;
+        {
+            // Passed pawns on another file can cancel an adjacent blocked pair.
+            // Treat a clear majority of adjacent pairs as evidence, not a lock.
+            if (standardConflicts == 0) return null;
+            string cells = ExpandBoardPosition(boardPosition);
+            int direction = 0;
+            for (int i = 8; i < cells.Length; i++)
+            {
+                if (cells[i - 8] == 'p' && cells[i] == 'P') direction++;
+                if (cells[i - 8] == 'P' && cells[i] == 'p') direction--;
+            }
+            return direction == 0 ? null : direction < 0;
+        }
 
         return flippedConflicts < standardConflicts;
     }
@@ -1643,15 +1693,6 @@ partial class Program
             return false;
 
         return !IsSparseExternalBoardPosition(GetBoardPosition(fen));
-    }
-
-    private static bool ShouldPromptForSparseExternalOrientation(string boardPosition, bool isAnalysisBoard, char referenceColor)
-    {
-        if (isAnalysisBoard || !IsSparseExternalBoardPosition(boardPosition))
-            return false;
-
-        return BoardPositionHasReferencePawn(boardPosition, referenceColor) ||
-               !BoardPositionHasAnyPawn(boardPosition);
     }
 
     private static OrientationAssessment? AssessExternalBoardOrientation(string fen)

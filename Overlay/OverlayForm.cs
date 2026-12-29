@@ -10,16 +10,29 @@ namespace ChessKit
         private readonly List<Rectangle> _rects = new();
         private readonly List<MoveArrow> _arrows = new();
         private MoveDisplayMode _moveDisplayMode = MoveDisplayMode.Arrows;
-        private const double PixelOpacity = 0.80;
-        private static readonly Color[] PixelColors =
+        private ArrowAppearance _appearance = ArrowAppearance.Default;
+        private double MoveOpacity => _freeWatermarkArmed && _freeInCooldown ? 1.0
+            : _moveDisplayMode == MoveDisplayMode.Pixels ? _pixels.Opacity / 100d : _appearance.Opacity / 100d;
+
+        internal void SetArrowAppearance(ArrowAppearance appearance)
         {
-            Color.FromArgb(24, 60, 48),
-            Color.FromArgb(29, 43, 79),
-            Color.FromArgb(77, 30, 49),
-            Color.FromArgb(72, 54, 15),
-            Color.FromArgb(54, 30, 76),
-            Color.FromArgb(20, 56, 72)
-        };
+            if (InvokeRequired) { BeginInvoke(() => SetArrowAppearance(appearance)); return; }
+            _appearance = appearance.Normalize();
+            if (_moveDisplayMode != MoveDisplayMode.Arrows || _coachOverlayData != null || _isFlashing || _arrows.Count == 0) return;
+            Opacity = MoveOpacity;
+            Invalidate();
+        }
+        private PixelAppearance _pixels = PixelAppearance.Default;
+
+        internal void SetPixelAppearance(PixelAppearance style)
+        {
+            if (InvokeRequired) { BeginInvoke(() => SetPixelAppearance(style)); return; }
+            _pixels=style.Normalize();
+            if (_moveDisplayMode!=MoveDisplayMode.Pixels || _coachOverlayData!=null || _isFlashing || _arrows.Count==0) return;
+            Opacity=MoveOpacity;
+            Invalidate();
+        }
+
         private CoachOverlayData? _coachOverlayData = null;
         private string _lastCoachSignature = "";
         private DateTime _hideAt = DateTime.MinValue;
@@ -29,6 +42,8 @@ namespace ChessKit
         private string _lastArrowSignature = "";
         private string _lastArrowGeometrySignature = "";
         private int _arrowGeneration = 0;
+        // A hide wins ties with queued redraws. A newer result opens a fresh generation.
+        private int _hiddenThroughGeneration = -1;
         // Count of move-arrow shows dropped because a newer generation already
         // owns the surface. Surfaced to the app so a stuck-arrow session is
         // diagnosable from runtime.log alone (arrow-timeline flag not required).
@@ -290,8 +305,7 @@ namespace ChessKit
         /// </summary>
         private (Rectangle? OldBoard, Rectangle NewBoard, bool SurfaceChanged) ApplyBoardScreenRect(Rectangle boardScreen)
         {
-            Rectangle pixelBoardScreen = boardScreen;
-            boardScreen = NormalizeBoardScreenRect(boardScreen);
+
 
             var formBounds = GetOverlayScreenBounds();
             bool surfaceChanged = Bounds != formBounds;
@@ -306,13 +320,7 @@ namespace ChessKit
                 boardScreen.Y - formBounds.Y,
                 boardScreen.Width,
                 boardScreen.Height);
-            // Corner marks need the exact grid, not the inscribed square used
-            // by the arrow renderer. Small aspect differences can cross a cell edge.
-            var localPixelBoardRect = new Rectangle(
-                pixelBoardScreen.X - formBounds.X,
-                pixelBoardScreen.Y - formBounds.Y,
-                pixelBoardScreen.Width,
-                pixelBoardScreen.Height);
+            var localPixelBoardRect = localBoardRect;
             Rectangle? oldBoard;
             Rectangle newBoard;
             lock (_lock)
@@ -324,17 +332,6 @@ namespace ChessKit
             }
 
             return (oldBoard, newBoard, surfaceChanged);
-        }
-
-        private static Rectangle NormalizeBoardScreenRect(Rectangle rect)
-        {
-            if (rect.Width <= 0 || rect.Height <= 0)
-                return rect;
-
-            int side = Math.Min(rect.Width, rect.Height);
-            int x = rect.X + ((rect.Width - side) / 2);
-            int y = rect.Y + ((rect.Height - side) / 2);
-            return new Rectangle(x, y, side, side);
         }
 
         private static Rectangle GetOverlayScreenBounds()
@@ -408,7 +405,7 @@ namespace ChessKit
             }
 
             if (showingMoves)
-                Opacity = mode == MoveDisplayMode.Pixels ? PixelOpacity : 0.30;
+                Opacity = MoveOpacity;
             Invalidate();
         }
 
@@ -430,7 +427,7 @@ namespace ChessKit
             bool shouldInvalidateContent = false;
             lock (_lock)
             {
-                if (generation < _arrowGeneration)
+                if (generation < _arrowGeneration || generation <= _hiddenThroughGeneration)
                 {
                     // A newer generation already owns the surface, so this show is
                     // dropped WITHOUT repainting - the exact mechanism that can
@@ -515,9 +512,7 @@ namespace ChessKit
                 }
             }
 
-            double targetOpacity = _freeWatermarkArmed && _freeInCooldown
-                ? 1.0
-                : _moveDisplayMode == MoveDisplayMode.Pixels ? PixelOpacity : 0.30;
+            double targetOpacity = MoveOpacity;
             if (Math.Abs(Opacity - targetOpacity) > 0.001)
                 Opacity = targetOpacity;
             bool wasVisible = Visible;
@@ -550,6 +545,9 @@ namespace ChessKit
             }
         }
 
+        internal bool ShowingMoveMarkers(int generation) => Visible && _arrowGeneration==generation &&
+            _moveDisplayMode!=MoveDisplayMode.None && _arrows.Count>0 && !_isFlashing;
+
         public void ShowCoachOverlay(Rectangle boardRect, CoachOverlayData data, int generation, int durationMs = 5000)
         {
             if (InvokeRequired)
@@ -562,7 +560,7 @@ namespace ChessKit
             bool contentChanged;
             lock (_lock)
             {
-                if (generation < _arrowGeneration)
+                if (generation < _arrowGeneration || generation <= _hiddenThroughGeneration)
                 {
                     // Same freeze mechanism as ShowMoveArrows: a superseded show
                     // is dropped without repainting. Count it so the coach
@@ -652,10 +650,11 @@ namespace ChessKit
             Hide();
         }
 
-        public void HideArrows(int generation, bool preserveFreeLimitWatermark = true)
+        public void HideArrows(int generation, bool preserveFreeLimitWatermark = true, bool clearSurface = false)
         {
-            if (InvokeRequired) { BeginInvoke(new Action(() => HideArrows(generation, preserveFreeLimitWatermark))); return; }
+            if (InvokeRequired) { BeginInvoke(new Action(() => HideArrows(generation, preserveFreeLimitWatermark, clearSurface))); return; }
 
+            Rectangle? erase = null;
             lock (_lock)
             {
                 if (generation < _arrowGeneration)
@@ -669,6 +668,8 @@ namespace ChessKit
                 }
 
                 _arrowGeneration = generation;
+                _hiddenThroughGeneration = generation;
+                _depthOnlyInvalidatePending = false;
                 _arrows.Clear();
                 _coachOverlayData = null;
                 _lastArrowSignature = "";
@@ -676,16 +677,25 @@ namespace ChessKit
                 _lastCoachSignature = "";
                 _freeWatermarkVisible = preserveFreeLimitWatermark && ShouldKeepFreeLimitWatermarkLocked();
                 _lastFreeWatermarkSignature = BuildFreeWatermarkSignature(_boardRect, _freeWatermarkVisible);
-                // Only hide if we're not showing rectangles
                 if (_rects.Count == 0 && !_freeWatermarkVisible)
                 {
                     _hideAt = DateTime.MinValue;
-                    Hide();
+                    // A hidden layered window can retain its last bitmap until
+                    // the first WM_PAINT after Show. Erase it in place between moves.
+                    if (clearSurface && Visible && _boardRect.HasValue)
+                        erase = _boardRect;
+                    else
+                        Hide();
                 }
                 else
                 {
                     Invalidate();
                 }
+            if (erase is { } board)
+            {
+                InvalidateBoardTransition(board, board, false);
+                Update();
+            }
             }
         }
 
@@ -784,6 +794,8 @@ namespace ChessKit
             base.WndProc(ref m);
         }
 
+        private int _lastPaintedGeneration = -1;
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
@@ -824,6 +836,12 @@ namespace ChessKit
             bool shouldDrawFreeWatermark =
                 freeWatermarkArmed && freeWatermarkVisible && (freeInCooldown || arrows.Count > 0 || coachOverlayData != null) && _boardRect.HasValue;
 
+            if (ArrowTimeline.Enabled && _lastPaintedGeneration != _arrowGeneration)
+            {
+                _lastPaintedGeneration = _arrowGeneration;
+                ArrowTimeline.Log("OVERLAY_PAINT", count: arrows.Count,
+                    extra: $"gen={_arrowGeneration} sig={_lastArrowGeometrySignature}");
+            }
             if (rects.Count == 0 && arrows.Count == 0 && coachOverlayData == null && !shouldDrawFreeWatermark) return;
 
             // Don't draw if we're in the "off" phase of flashing
@@ -872,78 +890,18 @@ namespace ChessKit
                 // None hides only the visuals; retained moves remain available to Auto Move.
                 if (moveDisplayMode == MoveDisplayMode.Pixels)
                 {
-                    DrawMovePixels(e.Graphics, pixelBoardRect ?? board, arrows);
+                    _pixels.Draw(e.Graphics, pixelBoardRect ?? board, arrows, overlay:true);
                 }
                 else if (moveDisplayMode == MoveDisplayMode.Arrows)
                 {
                     // Draw in reverse order so best move is on top.
                     foreach (var arrow in arrows.OrderByDescending(a => a.Strength))
                     {
-                        DrawLichessStyleArrow(e.Graphics, arrow, arrows.Count, board, squareSize);
+                        _appearance.DrawMove(e.Graphics, board, arrow, arrows.Count, squareSize, arrow.IsFlipped, overlay: true, peers: arrows);
                         DrawPromotionHint(e.Graphics, arrow, board, squareSize);
-                        TryDrawDepthBadge(e.Graphics, arrow, board, squareSize);
+                        if (_appearance.ShowDepth)
+                            TryDrawDepthBadge(e.Graphics, arrow, board, squareSize);
                     }
-                }
-            }
-        }
-
-        private static void DrawMovePixels(Graphics g, Rectangle board, IReadOnlyList<MoveArrow> moves)
-        {
-            if (board.Width < 80 || board.Height < 80)
-                return;
-
-            float squareWidth = board.Width / 8f;
-            float squareHeight = board.Height / 8f;
-            int inset = Math.Min(3, (int)Math.Min(squareWidth, squareHeight) / 10);
-            // Three pixels keep the destination's hollow centre distinguishable.
-            int size = Math.Min(3, (int)(Math.Min(squareWidth, squareHeight) - 2 * inset - 2) / 3);
-            var squareSlots = new Dictionary<(int Column, int Row), int>();
-            var state = g.Save();
-            try
-            {
-                g.SetClip(board, CombineMode.Intersect);
-                g.SmoothingMode = SmoothingMode.None;
-                // Use opaque fills: alpha fills would blend with the magenta color key.
-                // The layered window supplies transparency against the actual board.
-                foreach (var move in moves.OrderBy(m => m.Strength))
-                {
-                    int colorIndex = Math.Clamp(move.Strength - 1, 0, PixelColors.Length - 1);
-                    using var brush = new SolidBrush(PixelColors[colorIndex]);
-                    DrawSquare(move.FromFile, move.FromRank, move.IsFlipped, brush, isSource: true);
-                    DrawSquare(move.ToFile, move.ToRank, move.IsFlipped, brush, isSource: false);
-                }
-            }
-            finally
-            {
-                g.Restore(state);
-            }
-
-            void DrawSquare(int file, int rank, bool flipped, Brush brush, bool isSource)
-            {
-                if ((uint)file > 7 || (uint)rank > 7)
-                    return;
-
-                int column = flipped ? 7 - file : file;
-                int row = flipped ? rank : 7 - rank;
-                // A lone mark always has the same corner anchor, regardless of rank.
-                // Only shared squares need a compact two-column cluster.
-                squareSlots.TryGetValue((column, row), out int slot);
-                if (slot >= BuildLimits.MaxLines)
-                    return;
-                squareSlots[(column, row)] = slot + 1;
-                int right = (int)Math.Round(board.Left + (column + 1) * squareWidth);
-                int x = right - inset - size - slot % 2 * (size + 1);
-                int y = (int)Math.Round(board.Top + (row + 1) * squareHeight) - inset - size - slot / 2 * (size + 1);
-                if (isSource)
-                {
-                    g.FillRectangle(brush, x, y, size, size);
-                }
-                else
-                {
-                    g.FillRectangle(brush, x, y, size, 1);
-                    g.FillRectangle(brush, x, y + size - 1, size, 1);
-                    g.FillRectangle(brush, x, y + 1, 1, size - 2);
-                    g.FillRectangle(brush, x + size - 1, y + 1, 1, size - 2);
                 }
             }
         }
@@ -1023,8 +981,8 @@ namespace ChessKit
                     ? board.X + (7 - mark.File) * squareSize
                     : board.X + mark.File * squareSize;
                 float y = mark.IsFlipped
-                    ? board.Y + mark.Rank * squareSize
-                    : board.Y + (7 - mark.Rank) * squareSize;
+                    ? board.Y + mark.Rank * (board.Height / 8f)
+                    : board.Y + (7 - mark.Rank) * (board.Height / 8f);
 
                 float inset = Math.Clamp(squareSize * 0.13f, 6f, 14f);
                 var rect = new RectangleF(x + inset, y + inset, squareSize - inset * 2f, squareSize - inset * 2f);
@@ -1188,112 +1146,6 @@ namespace ChessKit
             return new RectangleF(board.Left + margin, board.Top + margin, panelWidth, panelHeight);
         }
 
-        private void DrawLichessStyleArrow(
-            Graphics g,
-            MoveArrow arrow,
-            int totalArrowCount,
-            Rectangle board,
-            float squareSize)
-        {
-            float fromX, fromY, toX, toY;
-
-            if (arrow.IsFlipped)
-            {
-                fromX = board.X + (7 - arrow.FromFile + 0.5f) * squareSize;
-                fromY = board.Y + (arrow.FromRank + 0.5f) * squareSize;
-                toX = board.X + (7 - arrow.ToFile + 0.5f) * squareSize;
-                toY = board.Y + (arrow.ToRank + 0.5f) * squareSize;
-            }
-            else
-            {
-                fromX = board.X + (arrow.FromFile + 0.5f) * squareSize;
-                fromY = board.Y + (7 - arrow.FromRank + 0.5f) * squareSize;
-                toX = board.X + (arrow.ToFile + 0.5f) * squareSize;
-                toY = board.Y + (7 - arrow.ToRank + 0.5f) * squareSize;
-            }
-
-            float dx = toX - fromX;
-            float dy = toY - fromY;
-            float length = (float)Math.Sqrt(dx * dx + dy * dy);
-            if (length <= 0) return;
-
-            float unitX = dx / length;
-            float unitY = dy / length;
-
-            // Keep the shaft starting/ending inside the source/target squares.
-            float startOffset = squareSize * 0.16f;
-            float endOffset = squareSize * 0.12f;
-
-            fromX += unitX * startOffset;
-            fromY += unitY * startOffset;
-            toX -= unitX * endOffset;
-            toY -= unitY * endOffset;
-
-            // Scale directly from the current square size so arrows stay visually
-            // consistent as the board is resized.
-            // Use a compressed growth curve so large boards do not blow up the arrows.
-            float normalizedSquare = Math.Clamp(squareSize / 80f, 0.70f, 1.30f);
-            float compressedScale = (float)Math.Pow(normalizedSquare, 0.55f);
-            float widthScale = Math.Clamp(compressedScale, 0.66f, 1.12f);
-            float lengthScale = Math.Clamp(compressedScale * 0.99f, 0.62f, 1.06f);
-            float smallBoardScale = Math.Clamp((squareSize - 44f) / 44f, 0.0f, 1.0f);
-            float primaryHeadDamping = 0.74f + (smallBoardScale * 0.26f);
-            float primaryThicknessDamping = 0.84f + (smallBoardScale * 0.16f);
-
-            // Rank 1 uses the strongest style and the final displayed rank uses
-            // the weakest. Every rank between them is evenly interpolated. The old
-            // hard-coded 1/2/3/default buckets made ranks 2 and 3 cluster together
-            // visually, especially once shaft and arrow-head sizes compounded.
-            float prominence = ArrowRankScale.GetProminence(arrow.Strength, totalArrowCount);
-            float strongestThickness = Math.Clamp(
-                squareSize * 0.218f * primaryThicknessDamping,
-                3.8f,
-                15.6f);
-            float weakestThickness = Math.Clamp(squareSize * 0.086f, 1.8f, 5.8f);
-
-            float thickness = ArrowRankScale.Lerp(weakestThickness, strongestThickness, prominence);
-            // AdjustableArrowCap dimensions are scaled by Pen.Width. Interpolate
-            // the final on-screen head dimensions, then convert back to cap units;
-            // interpolating both independently would reintroduce a compounded curve.
-            float weakestHeadWidthPixels = weakestThickness * 2.5f * widthScale;
-            float strongestHeadWidthPixels = strongestThickness * 4.75f * widthScale * primaryHeadDamping;
-            float weakestHeadLengthPixels = weakestThickness * 2.25f * lengthScale;
-            float strongestHeadLengthPixels = strongestThickness * 4.25f * lengthScale * primaryHeadDamping;
-            float headWidth = ArrowRankScale.Lerp(
-                weakestHeadWidthPixels,
-                strongestHeadWidthPixels,
-                prominence) / thickness;
-            float headLength = ArrowRankScale.Lerp(
-                weakestHeadLengthPixels,
-                strongestHeadLengthPixels,
-                prominence) / thickness;
-            Color arrowColor = Color.FromArgb(255, 38, 84, 132);
-
-            using (var pen = new Pen(arrowColor, thickness))
-            {
-                pen.StartCap = LineCap.Round;
-                pen.EndCap = LineCap.Custom;
-
-                using (var cap = new AdjustableArrowCap(headWidth, headLength, true))
-                {
-                    cap.MiddleInset = 0;
-                    cap.WidthScale = 1f;
-                    cap.BaseInset = 0;
-                    pen.CustomEndCap = cap;
-
-                    var state = g.Save();
-                    try
-                    {
-                        g.SetClip(board, CombineMode.Intersect);
-                        g.DrawLine(pen, fromX, fromY, toX, toY);
-                    }
-                    finally
-                    {
-                        g.Restore(state);
-                    }
-                }
-            }
-        }
 
         private void TryDrawDepthBadge(Graphics g, MoveArrow arrow, Rectangle board, float squareSize)
         {
@@ -1317,14 +1169,14 @@ namespace ChessKit
                 ? board.X + (7 - arrow.FromFile + 0.5f) * squareSize
                 : board.X + (arrow.FromFile + 0.5f) * squareSize;
             float fromY = arrow.IsFlipped
-                ? board.Y + (arrow.FromRank + 0.5f) * squareSize
-                : board.Y + (7 - arrow.FromRank + 0.5f) * squareSize;
+                ? board.Y + (arrow.FromRank + 0.5f) * (board.Height / 8f)
+                : board.Y + (7 - arrow.FromRank + 0.5f) * (board.Height / 8f);
             float toX = arrow.IsFlipped
                 ? board.X + (7 - arrow.ToFile + 0.5f) * squareSize
                 : board.X + (arrow.ToFile + 0.5f) * squareSize;
             float toY = arrow.IsFlipped
-                ? board.Y + (arrow.ToRank + 0.5f) * squareSize
-                : board.Y + (7 - arrow.ToRank + 0.5f) * squareSize;
+                ? board.Y + (arrow.ToRank + 0.5f) * (board.Height / 8f)
+                : board.Y + (7 - arrow.ToRank + 0.5f) * (board.Height / 8f);
 
             string text = arrow.Depth.ToString(System.Globalization.CultureInfo.InvariantCulture);
             float fontSize = Math.Clamp(squareSize * 0.21f, 14f, 22f);
@@ -1365,8 +1217,8 @@ namespace ChessKit
                 ? board.X + (7 - arrow.ToFile + 0.5f) * squareSize
                 : board.X + (arrow.ToFile + 0.5f) * squareSize;
             float centerY = arrow.IsFlipped
-                ? board.Y + (arrow.ToRank + 0.5f) * squareSize
-                : board.Y + (7 - arrow.ToRank + 0.5f) * squareSize;
+                ? board.Y + (arrow.ToRank + 0.5f) * (board.Height / 8f)
+                : board.Y + (7 - arrow.ToRank + 0.5f) * (board.Height / 8f);
 
             float boxSize = Math.Clamp(squareSize * 0.96f, 42f, 68f);
             float margin = Math.Clamp(squareSize * 0.14f, 8f, 16f);
@@ -1447,6 +1299,7 @@ namespace ChessKit
         public int Strength { get; set; } // 1=best; larger values are lower-ranked moves
         public bool IsFlipped { get; set; } // For black perspective
         public char PromotionPiece { get; set; }
+        internal int DecisionComplexity { get; set; } = 50;
         public char MovingSide { get; set; }
         public int Depth { get; set; }
     }
@@ -1663,14 +1516,14 @@ namespace ChessKit
                 ? board.X + (7 - arrow.FromFile + 0.5f) * squareSize
                 : board.X + (arrow.FromFile + 0.5f) * squareSize;
             float fromY = arrow.IsFlipped
-                ? board.Y + (arrow.FromRank + 0.5f) * squareSize
-                : board.Y + (7 - arrow.FromRank + 0.5f) * squareSize;
+                ? board.Y + (arrow.FromRank + 0.5f) * (board.Height / 8f)
+                : board.Y + (7 - arrow.FromRank + 0.5f) * (board.Height / 8f);
             float toX = arrow.IsFlipped
                 ? board.X + (7 - arrow.ToFile + 0.5f) * squareSize
                 : board.X + (arrow.ToFile + 0.5f) * squareSize;
             float toY = arrow.IsFlipped
-                ? board.Y + (arrow.ToRank + 0.5f) * squareSize
-                : board.Y + (7 - arrow.ToRank + 0.5f) * squareSize;
+                ? board.Y + (arrow.ToRank + 0.5f) * (board.Height / 8f)
+                : board.Y + (7 - arrow.ToRank + 0.5f) * (board.Height / 8f);
 
             string text = arrow.Depth.ToString(System.Globalization.CultureInfo.InvariantCulture);
             float fontSize = Math.Clamp(squareSize * 0.21f, 14f, 22f);

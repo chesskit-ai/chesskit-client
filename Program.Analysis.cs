@@ -52,6 +52,8 @@ partial class Program
         DateTime analysisStartedUtc,
         int analysisSessionVersion)
     {
+        var predictionEngine = _stockfish;
+        int predictionSettings = Volatile.Read(ref _liveEngineSettingsGeneration);
         if (!(result.Success && result.Variations.Any()))
             return false;
 
@@ -282,9 +284,8 @@ partial class Program
                     }
                 }
 
-                if (_lastTrackedBox.HasValue && _overlay != null)
+                if (_lastTrackedBox is { } coachBox && _overlay != null)
                 {
-                    var r = _lastTrackedBox.Value;
                     int generation = coachGeneration;
                     _overlay.BeginInvoke(new Action(() =>
                     {
@@ -298,7 +299,7 @@ partial class Program
                             {
                                 _showingMoves = true;
                                 RememberCoachOverlaySquares(capturedFEN, stableCoachData);
-                                _overlay.ShowCoachOverlay(new Rectangle(r.X, r.Y, r.Width, r.Height), stableCoachData, generation, 60000);
+                                _overlay.ShowCoachOverlay(new Rectangle(coachBox.X, coachBox.Y, coachBox.Width, coachBox.Height), stableCoachData, generation, 60000);
                                 RememberDisplayedArrowDepth(capturedFEN, achievedDepth);
                                 double stageLatencyMs = (DateTime.UtcNow - analysisStartedUtc).TotalMilliseconds;
                                 Log($"[{DateTime.Now:HH:mm:ss}] Showing coach overlay | Focus {stableCoachData.ComplexityScore} | {stableCoachData.Marks.Count} marks | {stableCoachData.Detail} | Depth {displayedResultDepth} | {stageLabel} | stage {stageLatencyMs:F0}ms");
@@ -408,6 +409,13 @@ partial class Program
             }
         }
 
+        if (!isAnalysisBoardPosition && arrows.Count > 0 && _autoMoveController?.Timing.Adaptive == true)
+        {
+            var usable = displayVariations.Where(v => v.Moves.Count > 0).Take(5).ToList();
+            if (usable.Count > 0)
+                arrows[0].DecisionComplexity = ScorePosition(capturedFEN, usable, analysisWasRotated).Complexity;
+        }
+
         if (!arrows.Any())
         {
             if (!isAnalysisBoardPosition &&
@@ -495,54 +503,63 @@ partial class Program
             Log($"[{DateTime.Now:HH:mm:ss}] Stable arrow repaint was unavailable; drawing {stageLabel} arrows instead");
         }
 
-        if (!isAnalysisBoardPosition &&
-            ShouldKeepCurrentExternalArrowOverlay(capturedFEN, arrows, out string keepReason))
+        int renderToken, arrowGeneration;
+        bool keepOverlay;
+        lock (_analysisLock)
         {
+            // Conversion and legal validation can span a board change.
+            if (!IsAnalysisRequestStillCurrent(capturedFEN, isBlackPerspective, analysisSessionVersion))
+                return false;
+
+            keepOverlay = !isAnalysisBoardPosition &&
+                ShouldKeepCurrentExternalArrowOverlay(capturedFEN, arrows, out _);
+            bool samePrimary = !isAnalysisBoardPosition && _showingMoves &&
+                _lastArrowSourceFEN == capturedFEN && SamePrimaryMove(_currentMoveArrows, arrows);
+            // The diff sample belongs to the primary move, not to the cosmetic
+            // ordering of the other lines. UI callbacks have their own generation.
+            renderToken = samePrimary
+                ? Volatile.Read(ref _arrowRenderToken)
+                : Interlocked.Increment(ref _arrowRenderToken);
+            arrowGeneration = keepOverlay
+                ? Volatile.Read(ref _arrowDisplayGeneration)
+                : Interlocked.Increment(ref _arrowDisplayGeneration);
             _currentMoveArrows = arrows;
             _lastArrowSourceFEN = capturedFEN;
-            RememberDisplayedArrowDepth(capturedFEN, achievedDepth);
-            RememberExternalArrowPerspectiveDisplay(capturedFEN, isBlackPerspective);
-            RememberExternalTopMoveDisplay(capturedFEN, displayVariations, achievedDepth);
-            LogDiag("ARROWS", $"kept current arrows without overlay redraw ({keepReason})");
-            return true;
         }
 
-        _currentMoveArrows = arrows;
-        _lastArrowSourceFEN = capturedFEN;
-        if (!isAnalysisBoardPosition)
-            _lastExternalArrowResultReadyUtc = DateTime.UtcNow;
         if (!isAnalysisBoardPosition)
         {
-            RememberExternalArrowGeometryUpdate(capturedFEN, arrows);
             RememberExternalArrowPerspectiveDisplay(capturedFEN, isBlackPerspective);
             RememberExternalTopMoveDisplay(capturedFEN, displayVariations, achievedDepth);
-
-            // Arrows for this position are now committed. Speculatively
-            // precompute the reply to the top move so that when the user plays
-            // it (the usual case), the next position is already analyzed. Skip
-            // when this very result came FROM the prefetch cache (no point
-            // predicting from a prediction) and for shallow intermediate
-            // stages (their top move may still change).
-            if (!string.Equals(stageLabel, "prefetch", StringComparison.Ordinal) &&
-                displayVariations.Count > 0)
+            if (keepOverlay)
             {
-                int reqDepth = GetPrefetchRequestedDepth();
-                if (achievedDepth >= Math.Min(reqDepth, RemoteMinimumExternalDisplayDepth))
-                    MaybeFireSpeculativePrefetch(expectedAnalysisFen, displayVariations, reqDepth);
-
-                // PV cache (free, local+remote): each displayed line carries its
-                // principal variation (the engine's predicted continuation), so
-                // the positions a few plies down each line are already analyzed.
-                // Cache them keyed by position; when the user plays a shown move
-                // (or the opponent follows the line), the reply paints instantly
-                // from cache with no re-analysis and no vision round-trip.
-                if (achievedDepth >= PvCacheMinDepth)
-                    PopulateAnalysisPvCache(expectedAnalysisFen, displayVariations, achievedDepth);
+                RememberDisplayedArrowDepth(capturedFEN, achievedDepth);
+                SeedReplies();
+                LogDiag("ARROWS", "kept current arrows without overlay redraw (geometry unchanged)");
+                return true;
             }
+            _lastExternalArrowResultReadyUtc = DateTime.UtcNow;
+            RememberExternalArrowGeometryUpdate(capturedFEN, arrows);
         }
-        int renderToken = Interlocked.Increment(ref _arrowRenderToken);
-        int arrowGeneration = Interlocked.Increment(ref _arrowDisplayGeneration);
-        ArrowTimeline.Log("ARROW_SCHEDULED", fen: capturedFEN, stage: stageLabel, depth: achievedDepth, count: arrows?.Count ?? 0, extra: $"gen={arrowGeneration}");
+
+        void SeedReplies()
+        {
+            if (isAnalysisBoardPosition || !SpeculativePrefetchActive || _coachModeEnabled ||
+                predictionEngine?.InfiniteAnalysis != false || stageLabel == "prefetch" ||
+                !ReferenceEquals(predictionEngine, _stockfish) ||
+                predictionSettings != Volatile.Read(ref _liveEngineSettingsGeneration) ||
+                !IsAnalysisRequestStillCurrent(capturedFEN, isBlackPerspective, analysisSessionVersion))
+                return;
+
+            int reqDepth = GetPrefetchRequestedDepth();
+            if (achievedDepth >= Math.Min(reqDepth, RemoteMinimumExternalDisplayDepth))
+                MaybeFireSpeculativePrefetch(expectedAnalysisFen, result.Variations, reqDepth, predictionEngine, predictionSettings);
+            if (achievedDepth >= PvCacheMinDepth)
+                PopulateAnalysisPvCache(expectedAnalysisFen, result.Variations, achievedDepth,
+                    predictionEngine.PredictionIdentity, predictionSettings, analysisSessionVersion);
+        }
+        ArrowTimeline.Log("ARROW_SCHEDULED", fen: capturedFEN, stage: stageLabel, depth: achievedDepth,
+            count: arrows?.Count ?? 0, extra: $"gen={arrowGeneration} side={expectedMovingSide} flipped={displayFlipped}");
 
         // === LATENCY DIAG: log T2-T0 (detection ? arrows set) and T2-T1 ===
         // T2-T0 is the full user-visible latency: from "board changed" to
@@ -596,10 +613,8 @@ partial class Program
             }
         }
 
-        if (arrows is not null && arrows.Count > 0 && _lastTrackedBox.HasValue)
+        if (arrows is not null && arrows.Count > 0 && _lastTrackedBox is { } r)
         {
-            var r = _lastTrackedBox.Value;
-
             if (IsActiveAnalysisBoardFen(capturedFEN) && _analysisBoardForm != null)
             {
                 _analysisBoardForm.BeginInvoke(new Action(() =>
@@ -639,19 +654,22 @@ partial class Program
             else if (_overlay != null)
             {
                 int generation = arrowGeneration;
-                _overlay.BeginInvoke(new Action(() =>
+                var targetOverlay = _overlay;
+                void PaintResult()
                 {
-                    if (renderToken != Volatile.Read(ref _arrowRenderToken))
-                        return;
-
                     lock (_analysisLock)
                     {
-                        if (IsAnalysisRequestStillCurrent(capturedFEN, isBlackPerspective, analysisSessionVersion) &&
+                        if (ReferenceEquals(targetOverlay, _overlay) && !targetOverlay.IsDisposed &&
+                            IsCurrentExternalDraw(capturedFEN, renderToken, generation) &&
+                            IsAnalysisRequestStillCurrent(capturedFEN, isBlackPerspective, analysisSessionVersion) &&
                             CanDisplayArrowsForCurrentState())
                         {
                             _showingMoves = true;
                             _lastExternalArrowsShownUtc = DateTime.UtcNow;
-                            _overlay.ShowMoveArrows(new Rectangle(r.X, r.Y, r.Width, r.Height), arrows, generation, 60000);
+                            var bounds = _lastTrackedBox ?? r;
+                            targetOverlay.ShowMoveArrows(new Rectangle(bounds.X, bounds.Y, bounds.Width, bounds.Height), arrows, generation, 60000);
+                            if(targetOverlay.ShowingMoveMarkers(generation))
+                                PlayAudio.OverlayShown(capturedFEN,_trackedHwnd);
                             RememberExternalOverlayArrowsShown(capturedFEN, arrows.Count);
                             RememberDisplayedArrowDepth(capturedFEN, achievedDepth);
                             AppUsageTelemetryClient.QueueAnalysisResult(
@@ -671,10 +689,34 @@ partial class Program
                             RefreshDebugView($"Showing {arrows.Count} arrows ({stageLabel})");
                         }
                     }
-                }));
+                }
+
+                // A local depth refinement can land within a frame of the
+                // preview. Only defer its first paint, never the search itself.
+                if (!_showingMoves && stageLabel is "quick" or "prefetch" &&
+                    predictionEngine is { IsRemoteEngineActive: false, InfiniteAnalysis: false } &&
+                    achievedDepth < predictionEngine.MaxDepth && _moveDisplayMode != MoveDisplayMode.None)
+                {
+                    _ = PostPreviewAsync();
+                }
+                else targetOverlay.BeginInvoke((Action)PaintResult);
+
+                async Task PostPreviewAsync()
+                {
+                    await Task.Delay(26).ConfigureAwait(false);
+                    if (generation != Volatile.Read(ref _arrowDisplayGeneration) || targetOverlay.IsDisposed)
+                    {
+                        ArrowTimeline.Log("PREVIEW_SUPERSEDED", stage: stageLabel, extra: $"gen={generation}");
+                        return;
+                    }
+                    try { targetOverlay.BeginInvoke((Action)PaintResult); }
+                    catch (InvalidOperationException) when (!targetOverlay.IsHandleCreated || targetOverlay.IsDisposed) { }
+                }
             }
         }
 
+        // Never delay the first paint to predict subsequent positions.
+        SeedReplies();
         var bestVar = result.Variations.First();
         if (!isAnalysisBoardPosition && _evalBarEnabled && _evalBar != null)
         {
@@ -849,28 +891,9 @@ partial class Program
         }
     }
 
-    private static CoachOverlayData BuildCoachOverlayData(
-        string fen,
-        IReadOnlyList<MoveVariation> variations,
-        char movingSide,
-        bool displayFlipped,
-        bool analysisWasRotated,
-        int depth,
-        int coachLevel,
-        int requestedMarkCount)
+    private static (int Complexity, bool Mate, bool ShortMate, double Gap, bool Capture, int CloseLines)
+        ScorePosition(string fen, IReadOnlyList<MoveVariation> usable, bool analysisWasRotated)
     {
-        var usable = variations.Where(v => v.Moves.Any()).Take(5).ToList();
-        if (usable.Count == 0)
-        {
-            return new CoachOverlayData
-            {
-                ComplexityScore = 0,
-                Title = "Coach",
-                Detail = "No stable engine line",
-                Depth = depth
-            };
-        }
-
         var best = usable[0];
         double bestCp = GetCoachScoreCentipawns(best);
         double secondCp = usable.Count > 1 ? GetCoachScoreCentipawns(usable[1]) : bestCp - 75.0;
@@ -903,6 +926,34 @@ partial class Program
             complexity = Math.Max(complexity, 76);
         else if (usable.Count == 1 && best.Moves.Count > 0)
             complexity = Math.Max(complexity, 56);
+        return (complexity, mateLine, shortMate, effectiveGapCp, firstMoveCapture, closeLines);
+    }
+
+    private static CoachOverlayData BuildCoachOverlayData(
+        string fen,
+        IReadOnlyList<MoveVariation> variations,
+        char movingSide,
+        bool displayFlipped,
+        bool analysisWasRotated,
+        int depth,
+        int coachLevel,
+        int requestedMarkCount)
+    {
+        var usable = variations.Where(v => v.Moves.Any()).Take(5).ToList();
+        if (usable.Count == 0)
+        {
+            return new CoachOverlayData
+            {
+                ComplexityScore = 0,
+                Title = "Coach",
+                Detail = "No stable engine line",
+                Depth = depth
+            };
+        }
+
+        var best = usable[0];
+        var (complexity, mateLine, shortMate, effectiveGapCp, firstMoveCapture, closeLines) =
+            ScorePosition(fen, usable, analysisWasRotated);
 
         string detail;
         if (mateLine)
@@ -1204,6 +1255,9 @@ partial class Program
 
     private static bool IsSameArrowSourcePosition(string fen)
     {
+        if (_analysisBothEnabled && !_currentFenIsAnalysisBoard &&
+            _currentMoveArrows is { Count: > 0 } current && current[0].MovingSide != _inferredSideToMove)
+            return false;
         return !string.IsNullOrWhiteSpace(_lastArrowSourceFEN) &&
                string.Equals(GetArrowPositionKey(_lastArrowSourceFEN), GetArrowPositionKey(fen), StringComparison.Ordinal);
     }
@@ -1490,10 +1544,13 @@ partial class Program
         int analysisSessionVersion,
         string reason)
     {
+        int repaintToken = Volatile.Read(ref _arrowRenderToken);
+        int generation = Volatile.Read(ref _arrowDisplayGeneration);
+        var source = _currentMoveArrows;
         if (_overlay == null ||
             !_lastTrackedBox.HasValue ||
-            _currentMoveArrows == null ||
-            _currentMoveArrows.Count == 0 ||
+            source == null ||
+            source.Count == 0 ||
             !IsSameArrowSourcePosition(fen))
         {
             return false;
@@ -1505,7 +1562,7 @@ partial class Program
             return true;
         }
 
-        var arrows = _currentMoveArrows
+        var arrows = source
             .Select(a => new MoveArrow
             {
                 FromFile = a.FromFile,
@@ -1519,10 +1576,6 @@ partial class Program
                 Depth = a.Depth
             })
             .ToList();
-        var r = _lastTrackedBox.Value;
-        int repaintToken = Volatile.Read(ref _arrowRenderToken);
-        int generation = _arrowDisplayGeneration;
-
         _overlay.BeginInvoke(new Action(() =>
         {
             if (repaintToken != Volatile.Read(ref _arrowRenderToken))
@@ -1530,11 +1583,13 @@ partial class Program
 
             lock (_analysisLock)
             {
-                if (IsAnalysisRequestStillCurrent(fen, isBlackPerspective, analysisSessionVersion) &&
+                if (IsCurrentExternalDraw(fen, repaintToken, generation) &&
+                    IsAnalysisRequestStillCurrent(fen, isBlackPerspective, analysisSessionVersion) &&
                     CanDisplayArrowsForCurrentState())
                 {
+                    if (_lastTrackedBox is not { } latest) return;
                     _showingMoves = true;
-                    _overlay.ShowMoveArrows(new Rectangle(r.X, r.Y, r.Width, r.Height), arrows, generation, 60000);
+                    _overlay.ShowMoveArrows(new Rectangle(latest.X, latest.Y, latest.Width, latest.Height), arrows, generation, 60000);
                     RememberExternalOverlayArrowsShown(fen, arrows.Count);
                     LogDiag("ARROWS", $"repainted stable arrows while holding redraw ({reason})");
                 }
@@ -1542,6 +1597,17 @@ partial class Program
         }));
 
         return true;
+    }
+
+    private static bool SamePrimaryMove(List<MoveArrow>? previous, List<MoveArrow> next)
+    {
+        var a = previous?.MinBy(m => m.Strength);
+        var b = next.MinBy(m => m.Strength);
+        return a != null && b != null && a.Strength == b.Strength &&
+               a.FromFile == b.FromFile && a.FromRank == b.FromRank &&
+               a.ToFile == b.ToFile && a.ToRank == b.ToRank &&
+               a.MovingSide == b.MovingSide && a.IsFlipped == b.IsFlipped &&
+               a.PromotionPiece == b.PromotionPiece;
     }
 
     private static bool ShouldKeepCurrentExternalArrowOverlay(
@@ -1712,7 +1778,7 @@ partial class Program
             arrows.Select(a =>
                 string.Create(
                     CultureInfo.InvariantCulture,
-                    $"{a.FromFile},{a.FromRank}>{a.ToFile},{a.ToRank}:{a.PromotionPiece}:{a.Strength:F3}")));
+                    $"{a.FromFile},{a.FromRank}>{a.ToFile},{a.ToRank}:{a.PromotionPiece}:{a.Strength}:{a.MovingSide}:{a.IsFlipped}")));
     }
 
     private static void ClearDisplayedArrowDepthMemory()
@@ -1828,7 +1894,7 @@ partial class Program
         string stageLabel,
         int analysisSessionVersion)
     {
-        if (_overlay == null || !_lastTrackedBox.HasValue)
+        if (_overlay == null || _lastTrackedBox is not { } r)
             return;
 
         int safeTargetDepth = Math.Max(1, targetDepth);
@@ -1869,7 +1935,6 @@ partial class Program
             ShowPanel = _coachCardEnabled
         };
 
-        var r = _lastTrackedBox.Value;
         int renderToken = Interlocked.Increment(ref _arrowRenderToken);
         int generation = Interlocked.Increment(ref _arrowDisplayGeneration);
 
@@ -2031,13 +2096,13 @@ partial class Program
     // full move. Licensed sessions keep prefetch for responsiveness.
     private static bool SpeculativePrefetchActive => _speculativePrefetchEnabled && !BuildLimits.IsFreeEdition;
 
-    private static void MaybeFireSpeculativePrefetch(string fenForAnalysis, IReadOnlyList<MoveVariation> variations, int requestedDepth)
+    private static void MaybeFireSpeculativePrefetch(string fenForAnalysis, IReadOnlyList<MoveVariation> variations,
+        int requestedDepth, UCIEngine engine, int settingsGeneration)
     {
         if (!SpeculativePrefetchActive || variations == null || variations.Count == 0)
             return;
 
-        var engine = _stockfish;
-        if (engine == null || !engine.IsRemotePrefetchAvailable)
+        if (!engine.IsRemotePrefetchAvailable)
             return;
 
         // One-time visibility into why prefetch may be idle, so a trace with no
@@ -2065,6 +2130,7 @@ partial class Program
 
             // Already cached fresh and deep enough - skip.
             if (_speculativePrefetchCache.TryGetValue(key, out var existing) &&
+                CanUsePrediction(existing, predicted) && !existing.IsContinuation &&
                 (DateTime.UtcNow - existing.StoredUtc).TotalMilliseconds < SpeculativePrefetchTtlMs &&
                 existing.Depth >= depth)
             {
@@ -2091,12 +2157,15 @@ partial class Program
                     if (result.Success && result.Variations.Any())
                     {
                         result.AnalysisFen = predictedFen;
-                        _speculativePrefetchCache[firedKey] = new SpeculativePrefetchEntry
+                        if (!StorePrediction(firedKey, new SpeculativePrefetchEntry
                         {
                             Result = result,
                             Depth = GetBestResultDepth(result),
                             StoredUtc = DateTime.UtcNow,
-                        };
+                            EngineIdentity = engine.PredictionIdentity,
+                            SettingsGeneration = settingsGeneration,
+                        }))
+                            return;
                         TrimSpeculativePrefetchCache();
                         ArrowTimeline.Log("PREFETCH_STORED", fen: predictedFen, depth: GetBestResultDepth(result), extra: $"key={firedKey} rank={rank}");
                     }
@@ -2117,65 +2186,169 @@ partial class Program
         }
     }
 
-    private static void PopulateAnalysisPvCache(string fenForAnalysis, IReadOnlyList<MoveVariation> variations, int achievedDepth)
+    // The full-move number is not part of a decision. A different half-move
+    // clock requires a fresh search; differing castling/EP rights are a miss.
+    private static ReadOnlySpan<char> RuleState(string? fen, int fields)
     {
-        if (!SpeculativePrefetchActive || variations == null || variations.Count == 0 || string.IsNullOrWhiteSpace(fenForAnalysis))
+        if (string.IsNullOrEmpty(fen))
+            return default;
+        int start = 0;
+        for (int i = 0; i < fields; i++)
+        {
+            int end = fen.IndexOf(' ', start);
+            if (end < 0)
+                return i == fields - 1 ? fen.AsSpan() : default;
+            start = end + 1;
+        }
+        return fen.AsSpan(0, start - 1);
+    }
+
+    private static bool CanUsePrediction(SpeculativePrefetchEntry entry, string? fen)
+    {
+        return ReferenceEquals(entry.EngineIdentity, _stockfish?.PredictionIdentity) &&
+               entry.SettingsGeneration == Volatile.Read(ref _liveEngineSettingsGeneration) &&
+               SameLegalPosition(fen, entry.Result.AnalysisFen);
+    }
+
+    private static bool SameLegalPosition(string? fen, string? predicted)
+    {
+        var rules = RuleState(fen, 4);
+        var other = RuleState(predicted, 4);
+        if (rules.IsEmpty || other.IsEmpty)
+            return false;
+        if (rules.SequenceEqual(other))
+            return true;
+
+        // Some FEN sources always list the passed square after a double
+        // push. Others omit it unless an opposing pawn can actually take.
+        var placementSideRights = RuleState(fen, 3);
+        if (!placementSideRights.SequenceEqual(RuleState(predicted, 3)))
+            return false;
+        var a = rules[(placementSideRights.Length + 1)..];
+        var b = other[(placementSideRights.Length + 1)..];
+        if (!a.SequenceEqual("-") && !b.SequenceEqual("-"))
+            return false;
+        var target = a.SequenceEqual("-") ? b : a;
+        if (target.Length != 2 || target[0] is < 'a' or > 'h')
+            return false;
+
+        try
+        {
+            string withTarget = a.SequenceEqual("-") ? predicted! : fen!;
+            var board = ChessBoard.LoadFromFen(withTarget, AutoEndgameRules.All);
+            bool white = GetSideToMove(withTarget) == 'w';
+            if (target[1] != (white ? '6' : '3'))
+                return false;
+            int file = target[0] - 'a';
+            for (int x = file - 1; x <= file + 1; x += 2)
+            {
+                if (x is < 0 or > 7)
+                    continue;
+                var pawn = board[new Position((short)x, (short)(white ? 4 : 3))];
+                if (pawn != null && pawn.Color == (white ? PieceColor.White : PieceColor.Black) &&
+                    char.ToLowerInvariant(pawn.Type.AsChar) == 'p')
+                    return false;
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool StorePrediction(string key, SpeculativePrefetchEntry entry)
+    {
+        while (ReferenceEquals(entry.EngineIdentity, _stockfish?.PredictionIdentity) &&
+               entry.SettingsGeneration == Volatile.Read(ref _liveEngineSettingsGeneration))
+        {
+            if (!_speculativePrefetchCache.TryGetValue(key, out var old))
+            {
+                if (_speculativePrefetchCache.TryAdd(key, entry))
+                    return true;
+                continue;
+            }
+
+            if (CanUsePrediction(old, entry.Result.AnalysisFen) &&
+                (entry.StoredUtc - old.StoredUtc).TotalMilliseconds <= SpeculativePrefetchTtlMs &&
+                (old.Depth > entry.Depth || (old.Depth == entry.Depth &&
+                    (entry.IsContinuation || !old.IsContinuation))))
+                return false;
+            if (_speculativePrefetchCache.TryUpdate(key, entry, old))
+                return true;
+        }
+        return false;
+    }
+
+    private static void PopulateAnalysisPvCache(string fenForAnalysis, IReadOnlyList<MoveVariation> variations, int achievedDepth,
+        object? engineIdentity, int settingsGeneration, int sessionVersion)
+    {
+        if (!SpeculativePrefetchActive || variations.Count == 0 || string.IsNullOrWhiteSpace(fenForAnalysis))
             return;
 
         DateTime now = DateTime.UtcNow;
         int lines = Math.Min(variations.Count, PvCacheTopLines);
         int filled = 0;
-
-        for (int i = 0; i < lines; i++)
+        for (int i = 0; i < lines && sessionVersion == GetAnalysisSessionVersion(); i++)
         {
             var pv = variations[i].Moves;
             if (pv == null || pv.Count < 2)
                 continue;
 
-            string fen = fenForAnalysis;
+            int depth = variations[i].Depth > 0 ? Math.Min(achievedDepth, variations[i].Depth) : achievedDepth;
             int maxPlies = Math.Min(PvCacheMaxPlies, pv.Count - 1);
-            for (int ply = 0; ply < maxPlies; ply++)
+            // Keep the rules engine's state across this line. Never share a
+            // mutable board between lines, streaming updates, or workers.
+            try
             {
-                string? nextFen = PredictNextAnalysisFen(fen, pv[ply]);
-                if (nextFen == null)
-                    break;
-
-                // The continuation from the position AFTER pv[ply] is pv[ply+1..],
-                // whose first move is the best reply there.
-                var remaining = new List<string>(pv.Count - ply - 1);
-                for (int k = ply + 1; k < pv.Count; k++)
-                    remaining.Add(pv[k]);
-                if (remaining.Count == 0)
-                    break;
-
-                string key = SpeculativePrefetchKeyFromFen(nextFen);
-                int entryDepth = Math.Max(1, achievedDepth - (ply + 1));
-                if (key.Length > 0 &&
-                    (!_speculativePrefetchCache.TryGetValue(key, out var existing) ||
-                     existing.Depth < entryDepth ||
-                     (now - existing.StoredUtc).TotalMilliseconds > SpeculativePrefetchTtlMs))
+                var board = ChessBoard.LoadFromFen(fenForAnalysis, AutoEndgameRules.All);
+                for (int ply = 0; ply < maxPlies; ply++)
                 {
+                    string uci = pv[ply];
+                    if (uci.Length is not (4 or 5))
+                        break;
+                    var origin = new Position((short)(uci[0] - 'a'), (short)(uci[1] - '1'));
+                    var target = new Position((short)(uci[2] - 'a'), (short)(uci[3] - '1'));
+                    var piece = board[origin];
+                    if (piece == null)
+                        break;
+                    // Move validates the exact pair through the library. Generate
+                    // choices only to disambiguate promotions and castling.
+                    Move? match = uci.Length == 5 || char.ToLowerInvariant(piece.Type.AsChar) == 'k' ||
+                        (char.ToLowerInvariant(piece.Type.AsChar) == 'p' && target.Y is 0 or 7)
+                        ? board.Moves(origin, false, false).FirstOrDefault(m =>
+                            m.NewPosition == target && string.Equals(ToUciMove(m), uci, StringComparison.OrdinalIgnoreCase))
+                        : new Move(origin, target);
+                    if (match == null || !board.Move(match))
+                        break;
+
+                    string nextFen = board.ToFen();
+                    string key = SpeculativePrefetchKeyFromFen(nextFen);
+                    int entryDepth = Math.Max(1, depth - (ply + 1));
+                    if (key.Length == 0 || sessionVersion != GetAnalysisSessionVersion())
+                        break;
+                    var remaining = pv.GetRange(ply + 1, pv.Count - ply - 1);
                     var result = new BestMoveResult
                     {
                         Success = true,
                         BestMove = remaining[0],
-                        Variations = new List<MoveVariation>
-                        {
-                            new MoveVariation { Rank = 1, Depth = entryDepth, Moves = new List<string>(remaining) }
-                        },
+                        Variations = [new MoveVariation { Rank = 1, Depth = entryDepth, Moves = remaining }],
                         AnalysisDepth = entryDepth,
                         AnalysisFen = nextFen,
                     };
-                    _speculativePrefetchCache[key] = new SpeculativePrefetchEntry
+                    if (StorePrediction(key, new SpeculativePrefetchEntry
                     {
-                        Result = result,
-                        Depth = entryDepth,
-                        StoredUtc = now,
-                    };
-                    filled++;
+                        Result = result, Depth = entryDepth, StoredUtc = now, IsContinuation = true,
+                        EngineIdentity = engineIdentity, SettingsGeneration = settingsGeneration
+                    }))
+                        filled++;
                 }
-
-                fen = nextFen;
+            }
+            catch (Exception ex)
+            {
+                // Incomplete or malformed principal variations cannot invalidate
+                // the accepted root result, or stop other lines being cached.
+                LogDiag("ENGINE", $"PV prediction skipped: {ex.Message}");
             }
         }
 
@@ -2185,7 +2358,6 @@ partial class Program
             ArrowTimeline.Log("PV_CACHE_FILL", fen: fenForAnalysis, depth: achievedDepth, count: filled);
         }
     }
-
     private static void TrimSpeculativePrefetchCache()
     {
         if (_speculativePrefetchCache.Count <= SpeculativePrefetchCacheMaxEntries)
@@ -2196,7 +2368,7 @@ partial class Program
             .Take(_speculativePrefetchCache.Count - SpeculativePrefetchCacheMaxEntries)
             .ToList())
         {
-            _speculativePrefetchCache.TryRemove(kvp.Key, out _);
+            _speculativePrefetchCache.TryRemove(kvp);
         }
     }
 
@@ -2208,14 +2380,15 @@ partial class Program
         bool analysisWasRotated,
         int requestedDepth,
         int analysisSessionVersion,
-        out bool wireStillNeeded)
+        out bool wireStillNeeded,
+        out int servedDepth)
     {
         wireStillNeeded = true;
-        if (!SpeculativePrefetchActive)
+        servedDepth = 0;
+        if (!SpeculativePrefetchActive || _coachModeEnabled || requestedDepth <= 0)
             return false;
 
-        // The cache is engine-agnostic: remote prefetch AND local PV entries
-        // both serve from here. (Previously gated to remote-only.)
+        // Both engines share the cache, but not each other's predictions.
         var engine = _stockfish;
         if (engine == null)
             return false;
@@ -2236,16 +2409,18 @@ partial class Program
 
         if ((DateTime.UtcNow - entry.StoredUtc).TotalMilliseconds > SpeculativePrefetchTtlMs)
         {
-            _speculativePrefetchCache.TryRemove(key, out _);
+            _speculativePrefetchCache.TryRemove(new KeyValuePair<string, SpeculativePrefetchEntry>(key, entry));
             ArrowTimeline.Log("PREFETCH_MISS", fen: capturedFEN, extra: "stale");
             if (_bulletProfileEnabled)
                 ArrowTimeline.Log("BULLET", fen: capturedFEN, extra: "prefetch-cache MISS (stale)");
             return false;
         }
 
-        // Stamp the cached result onto THIS request's exact FEN so the apply
-        // guard accepts it. board+side already match (same key), so the moves
-        // are valid for the live position.
+        if (!CanUsePrediction(entry, fenForAnalysis) ||
+            (entry.IsContinuation && entry.Depth > requestedDepth))
+            return false;
+
+        // Rebase counters only after checking position, side and legal rights.
         var served = new BestMoveResult
         {
             Success = entry.Result.Success,
@@ -2274,50 +2449,60 @@ partial class Program
         ArrowTimeline.Log("PREFETCH_HIT", fen: capturedFEN, depth: entry.Depth, extra: $"key={key}");
         if (_bulletProfileEnabled)
             ArrowTimeline.Log("BULLET", fen: capturedFEN, depth: entry.Depth, extra: "prefetch-cache HIT");
-        // Skip the wire entirely when the cached answer is already at least as
-        // deep as requested; otherwise the arrows are showing now and the wire
-        // runs only to refine.
-        wireStillNeeded = entry.Depth < requestedDepth;
+        // A single continuation is a preview, not a complete MultiPV search.
+        servedDepth = entry.Depth;
+        wireStillNeeded = !IsCompletePrediction(entry, fenForAnalysis, requestedDepth, GetLiveAnalysisMultiPvCount());
+        if (!wireStillNeeded && entry.Depth >= PvCacheMinDepth)
+            PopulateAnalysisPvCache(fenForAnalysis, served.Variations, entry.Depth,
+                entry.EngineIdentity, entry.SettingsGeneration, analysisSessionVersion);
         return true;
     }
 
-    private static void AnalyzePosition(bool isBlackPerspective, int analysisRunId, CancellationTokenSource analysisCancellation)
+    private static bool IsCompletePrediction(SpeculativePrefetchEntry entry, string fen, int depth, int lines)
     {
-        if (!_isTracking || _stockfish == null || string.IsNullOrEmpty(_currentFEN))
+        // CanUsePrediction checked the first four fields, including any
+        // equivalent non-capturable EP notation. The halfmove clock matters too.
+        var rules = RuleState(fen, 5);
+        var other = RuleState(entry.Result.AnalysisFen, 5);
+        return !entry.IsContinuation && entry.Depth >= depth &&
+               !rules.IsEmpty && !other.IsEmpty &&
+               rules[rules.LastIndexOf(' ')..].SequenceEqual(other[other.LastIndexOf(' ')..]) &&
+               entry.Result.Variations.Count >= lines &&
+               entry.Result.Variations.Take(lines).All(v => v.Moves.Count > 0 && v.Depth >= depth);
+    }
+
+    private static void AnalyzePosition(bool isBlackPerspective, int analysisRunId, CancellationTokenSource analysisCancellation,
+        string capturedFEN, int analysisSessionVersion, UCIEngine? engine)
+    {
+        if (!_isTracking || engine == null || string.IsNullOrEmpty(capturedFEN))
         {
-            _analysisInProgress = false;
+            Interlocked.CompareExchange(ref _analysisCancellation, null, analysisCancellation);
             analysisCancellation.Dispose();
+            if (analysisRunId == Volatile.Read(ref _analysisRunId))
+                _analysisInProgress = false;
             return;
         }
 
         string perspectiveStr = isBlackPerspective ? "BLACK" : "WHITE";
-        var engine = _stockfish;
         CancellationToken analysisToken = analysisCancellation.Token;
+        bool StillCurrent() =>
+            !analysisToken.IsCancellationRequested && ReferenceEquals(engine, _stockfish) &&
+            analysisRunId == Volatile.Read(ref _analysisRunId) &&
+            IsAnalysisRequestStillCurrent(capturedFEN, isBlackPerspective, analysisSessionVersion) &&
+            !IsExternalBoardOutputSuspended() && (!_awaitingRawBoardConfirmation || _currentFenIsAnalysisBoard);
 
         Task.Run(async () =>
         {
             Action<BestMoveResult>? streamHandler = null;
             try
             {
-                if (analysisToken.IsCancellationRequested)
+                if (!StillCurrent())
                 {
-                    if (analysisRunId == Volatile.Read(ref _analysisRunId))
-                        _analysisInProgress = false;
                     LogDiag("ENGINE", "analysis canceled before start");
                     return;
                 }
 
-                if (IsExternalBoardOutputSuspended())
-                {
-                    if (analysisRunId == Volatile.Read(ref _analysisRunId))
-                        _analysisInProgress = false;
-                    LogDiag("ENGINE", "analysis canceled before start while external board output is suspended");
-                    return;
-                }
-
                 Log($"[{DateTime.Now:HH:mm:ss}] Starting analysis for {perspectiveStr}");
-                string capturedFEN = _currentFEN;
-                int analysisSessionVersion = GetAnalysisSessionVersion();
 
                 bool useAuthoritativeAnalysisBoardTurn = ShouldUseAuthoritativeAnalysisBoardTurn(capturedFEN);
                 bool bypassWaiting = ShouldBypassWaitingForExternalBothMode(capturedFEN);
@@ -2334,7 +2519,6 @@ partial class Program
                     ClearActiveArrows("waiting for White's first move");
 
                     Log($"[{DateTime.Now:HH:mm:ss}] Waiting for White's first move");
-                    _analysisInProgress = false;
                     return;
                 }
 
@@ -2344,7 +2528,6 @@ partial class Program
                     RefreshDebugView("Waiting for opponent's move");
                     ArrowTimeline.Log("ANALYZE_SKIPPED", fen: capturedFEN, reason: "waiting for opponent");
                     ClearActiveArrows("analysis gated - waiting for opponent");
-                    _analysisInProgress = false;
                     return;
                 }
 
@@ -2390,17 +2573,16 @@ partial class Program
                         ArrowTimeline.Log("VISION_STALL_REACQUIRE", fen: capturedFEN, ms: sinceLastConfirmMs);
                         Log($"[{DateTime.Now:HH:mm:ss}] Detection stalled {sinceLastConfirmMs / 1000.0:F1}s with the window still - forcing board re-acquire");
                         HandleBoardContentLostInHealthyWindow();
-                        _analysisInProgress = false;
                         return;
                     }
 
                     ArrowTimeline.Log("ANALYZE_SKIPPED", fen: capturedFEN, reason: "detection disagrees with confirmed position");
                     Log($"[{DateTime.Now:HH:mm:ss}] Detection disagrees with confirmed position - skipping analysis");
-                    _analysisInProgress = false;
                     return;
                 }
 
-                ArrowTimeline.Log("ANALYZE_START", fen: capturedFEN, extra: $"session={analysisSessionVersion}");
+                ArrowTimeline.Log("ANALYZE_START", fen: capturedFEN,
+                    extra: $"session={analysisSessionVersion} side={(isBlackPerspective ? 'b' : 'w')} inferred={_inferredSideToMove}");
 
                 string fenForAnalysis = capturedFEN;
                 bool effectiveBoardIsFlipped = GetEffectiveBoardFlipped(capturedFEN);
@@ -2449,31 +2631,33 @@ partial class Program
                     _currentMoveArrows != null &&
                     _currentMoveArrows.Any();
 
-                // Speculative prefetch serve: if the reply to this exact
-                // position was precomputed while it was the opponent's turn,
-                // paint it now (no wire round-trip). When the cached depth is
-                // already at/above the requested depth, skip the wire request
-                // entirely - the common fast path. Otherwise the arrows are up
-                // and the normal request continues only to refine. The finally
-                // block below restores _analysisInProgress on the skip path.
-                // Cache serve works for BOTH engines now: remote prefetch
-                // entries AND local PV-cache entries live in the same cache.
-                // (Was remote-only.) On a hit the arrows paint instantly; if the
-                // cached line is at least as deep as requested we skip the
-                // engine call entirely, otherwise it paints now and the engine
-                // refines (e.g. a 1-line PV preview -> full multi-line analysis).
+                // Serve a validated prediction while the prior search drains.
+                // A sufficiently deep preview replaces only the quick pass.
+                bool refinePreview = false;
                 if (!infiniteAnalysis &&
                     !refinementOnly &&
                     !IsActiveAnalysisBoardFen(capturedFEN) &&
                     TryServeSpeculativePrefetch(
                         capturedFEN, fenForAnalysis, isBlackPerspective,
                         effectiveBoardIsFlipped, needsRotation, requestedDepth,
-                        analysisSessionVersion, out bool wireStillNeeded) &&
-                    !wireStillNeeded)
+                        analysisSessionVersion, out bool wireStillNeeded, out int servedDepth))
                 {
-                    Log($"[{DateTime.Now:HH:mm:ss}] Served arrows from cache; skipping engine call");
-                    return;
+                    if (!wireStillNeeded)
+                    {
+                        Log($"[{DateTime.Now:HH:mm:ss}] Served arrows from cache; skipping engine call");
+                        return;
+                    }
+                    if (servedDepth >= quickDepth)
+                    {
+                        displayedDepthBeforeAnalysis = servedDepth;
+                        refinementOnly = true;
+                        refinePreview = true;
+                    }
                 }
+
+                await WaitForEngineDrainAsync(engine, analysisToken).ConfigureAwait(false);
+                if (!StillCurrent())
+                    return;
 
                 if (infiniteAnalysis && !refinementOnly)
                 {
@@ -2499,6 +2683,9 @@ partial class Program
                     !refinementOnly &&
                     requestedDepth > quickDepth &&
                     quickDepth > 0;
+
+                if (!StillCurrent())
+                    return;
 
                 bool allowStreamedExternalUpdates =
                     useSingleRemoteStreamingSearch ||
@@ -2595,9 +2782,11 @@ partial class Program
                 }
                 bool refinedApplied = false;
                 BestMoveResult? result = null;
-                bool refinementNeeded = infiniteAnalysis || (requestedDepth > 0 && quickAchievedDepth < requestedDepth);
+                bool refinementNeeded = infiniteAnalysis || refinePreview || (requestedDepth > 0 && quickAchievedDepth < requestedDepth);
                 if (refinementNeeded)
                 {
+                    if (!StillCurrent())
+                        return;
                     DateTime refinedAnalysisStartedUtc = DateTime.UtcNow;
                     if (progressiveExternalInfinite)
                     {

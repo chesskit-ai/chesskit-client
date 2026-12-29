@@ -3,12 +3,38 @@ namespace ChessKit
     internal sealed record AutoMoveObservation(
         IntPtr Window, Rectangle WindowBounds, Rectangle BoardBounds,
         string Fen, string Move, bool Flipped, bool CanAct, bool PositionSettled = true, long CaptureGeneration = 0,
-        string SuggestionFen = "");
+        string SuggestionFen = "", int Complexity = 50);
+
+    internal sealed record AutoMoveTiming(bool Smooth = false, int TravelMs = 175,
+        bool Adaptive = false, int EasyMs = 150, int ComplexMs = 1200, int VariationMs = 0)
+    {
+        internal AutoMoveTiming Normalized()
+        {
+            int easy = Math.Clamp(EasyMs, 0, 2000);
+            return this with
+            {
+                TravelMs = Math.Clamp(TravelMs, 75, 350), EasyMs = easy,
+                ComplexMs = Math.Clamp(ComplexMs, easy, 6000), VariationMs = Math.Clamp(VariationMs, 0, 500)
+            };
+        }
+
+        internal int DelayFor(int score)
+        {
+            if (!Adaptive) return 0;
+            int delay = EasyMs + (ComplexMs - EasyMs) * Math.Clamp(score, 0, 100) / 100;
+            if (VariationMs > 0) delay += Random.Shared.Next(-VariationMs, VariationMs + 1);
+            return Math.Clamp(delay, EasyMs, ComplexMs);
+        }
+    }
 
     internal interface IAutoMoveInput
     {
         bool IsReady(AutoMoveObservation observation);
         bool TryClick(AutoMoveObservation observation, Point point);
+        bool TryMovePointer(AutoMoveObservation observation, Point point) => false;
+        Point? FindPromotionChoice(AutoMoveObservation observation, Point destination) => null;
+        bool TryChoosePromotion(AutoMoveObservation observation, Point destination, Point point) =>
+            observation.BoardBounds.Contains(point) && TryClick(observation, point);
         Point CursorPosition { get; }
         string FailureReason => "";
         bool RequiresManualRecovery => false;
@@ -25,6 +51,13 @@ namespace ChessKit
         private AutoMoveObservation? _candidate;
         private AutoMoveObservation? _rejectedSuggestion;
         private DateTime _candidateSince;
+        private int _delayMs;
+        private DateTime _travelStarted;
+        private Point _travelOrigin;
+        private Point _travelLast;
+        private DateTime _nextPickerCheck;
+        private Point? _pickerChoice;
+        private bool _pickerPrompted;
         private Point _pointerAnchor;
         private DateTime _pointerQuietSince;
         private DateTime _deadline;
@@ -41,16 +74,19 @@ namespace ChessKit
         private string _lastReplyObservation = "";
         private bool _lastReplyValid;
         private int _keyContextVersion;
-        private enum Stage { Idle, SelectingSource, SourceClicked, AwaitingConfirmation }
+        private enum Stage { Idle, SelectingSource, SourceClicked, AwaitingPromotion, AwaitingConfirmation }
 
         public bool Enabled { get; private set; }
         public AutoMoveMode Mode { get; private set; }
-        internal bool IsCompletingInput => _stage == Stage.SourceClicked;
+        internal AutoMoveTiming Timing { get; private set; } = new();
+        internal bool AutoPromote { get; set; } = true;
+        internal bool IsCompletingInput => _stage is Stage.SourceClicked or Stage.AwaitingPromotion;
         internal bool HasPendingInput => _stage != Stage.Idle;
         internal AutoMoveObservation? PendingObservation => _stage == Stage.Idle ? null : _candidate;
         internal int KeyContextVersion => Volatile.Read(ref _keyContextVersion);
         public event Action<bool, string>? EnabledChanged;
         public event Action<string>? MoveFailed;
+        public event Action<string>? PromotionRequested;
         public event Action<AutoMoveObservation, string>? SuggestionRejected;
 
         public AutoMoveController(IAutoMoveInput input, Func<string, string, string?> predict,
@@ -81,6 +117,7 @@ namespace ChessKit
             _expectedFen = "";
             _lastWaitReason = "";
             _sessionWindow = IntPtr.Zero;
+            _travelStarted = default;
             _requestedMove = null;
             _lastConfirmationObservation = "";
             _lastReplyObservation = "";
@@ -88,6 +125,16 @@ namespace ChessKit
             // after a fresh, validated physical key press, never on its own.
             _log($"[AUTO] {(enabled ? "enabled" : "stopped")} (mode={Mode}): {reason}{context}");
             EnabledChanged?.Invoke(enabled, reason);
+        }
+
+        public void SetTiming(AutoMoveTiming timing)
+        {
+            var next = timing.Normalized();
+            if (Timing == next) return;
+            if (_stage != Stage.Idle) Stop("timing changed during input");
+            _candidate = null;
+            _travelStarted = default;
+            Timing = next;
         }
 
         public void SetMode(AutoMoveMode mode)
@@ -141,6 +188,12 @@ namespace ChessKit
                 return;
             }
 
+            if (_stage == Stage.AwaitingPromotion)
+            {
+                AdvancePromotion(observation, now);
+                return;
+            }
+
             if (_stage == Stage.AwaitingConfirmation)
             {
                 string observedBoard = observation == null ? "" : Placement(observation.Fen);
@@ -172,7 +225,7 @@ namespace ChessKit
             {
                 // A changed board before destination input cancels the attempt;
                 // selection feedback must never count as a completed move.
-                if (now >= _deadline.AddMilliseconds(500))
+                if (now >= _deadline.AddMilliseconds(500 + (Timing.Smooth ? Timing.TravelMs : 0)))
                 {
                     FailMove($"input sequence timed out ({(now - _deadline).TotalMilliseconds:0}ms past destination deadline)");
                     return;
@@ -194,13 +247,24 @@ namespace ChessKit
                 if (now < _deadline) return;
                 if (observation == null) return;
                 Point currentPointer = _input.CursorPosition;
-                if (!PointerNear(currentPointer, _source, Math.Clamp(Math.Min(observation.BoardBounds.Width, observation.BoardBounds.Height) / 32, 8, 24)))
+                if (!PointerNear(currentPointer, _travelStarted == default ? _source : _travelLast, PointerTolerance(observation)))
                 {
                     _lastConfirmationObservation = $"cursor={currentPointer}; source={_source}; target={_target}; fen={observation.Fen}";
                     FailMove("mouse moved away from the selected square");
                     return;
                 }
+                if (!AdvancePointer(observation, _target, now)) return;
                 if (!_input.TryClick(observation, _target)) { FailMove("destination click failed: " + _input.FailureReason); return; }
+                if (_candidate!.Move.Length == 5)
+                {
+                    _stage = Stage.AwaitingPromotion;
+                    _deadline = now.AddSeconds(12);
+                    _nextPickerCheck = now.AddMilliseconds(100);
+                    _pickerChoice = null;
+                    _pickerPrompted = false;
+                    _log($"[AUTO] promotion {_candidate.Move}: waiting for board or picker");
+                    return;
+                }
                 _stage = Stage.AwaitingConfirmation;
                 _deadline = now.AddSeconds(3);
                 _log($"[AUTO] sent {_candidate!.Move}; awaiting board confirmation");
@@ -229,6 +293,7 @@ namespace ChessKit
                 !_input.IsReady(observation) ? "board focus or input not ready" : "";
             if (waitReason.Length > 0)
             {
+                _travelStarted = default;
                 _candidate = null;
                 if (_lastWaitReason != waitReason)
                 {
@@ -245,35 +310,39 @@ namespace ChessKit
             {
                 _candidate = observation;
                 _candidateSince = now;
+                _delayMs = Mode == AutoMoveMode.FullAuto ? Timing.DelayFor(observation.Complexity) : 0;
+                _travelStarted = default;
                 _pointerAnchor = _input.CursorPosition;
                 _pointerQuietSince = now;
                 return;
             }
             Point pointer = _input.CursorPosition;
-            if (!PointerNear(pointer, _pointerAnchor, Math.Clamp(Math.Min(observation.BoardBounds.Width, observation.BoardBounds.Height) / 64, 4, 12)))
+            if (_travelStarted != default && !PointerNear(pointer, _travelLast, PointerTolerance(observation)))
+            {
+                FailMove("pointer moved during travel to source");
+                return;
+            }
+            if (_travelStarted == default && !PointerNear(pointer, _pointerAnchor, Math.Clamp(Math.Min(observation.BoardBounds.Width, observation.BoardBounds.Height) / 64, 4, 12)))
             {
                 _pointerAnchor = pointer;
                 _pointerQuietSince = now;
             }
-            if (now < _candidateSince.AddMilliseconds(180) || now < _pointerQuietSince.AddMilliseconds(120)) return;
+            if (now < _candidateSince.AddMilliseconds(180 + _delayMs) || now < _pointerQuietSince.AddMilliseconds(120)) return;
 
             if (!TryGetPoints(observation, out _source, out _target))
             {
                 RejectSuggestion(observation, "invalid move coordinates or board bounds");
                 return;
             }
-            string? predicted = _predict(observation.Fen, observation.Move);
+            string? predicted = _travelStarted == default || _candidate.Fen != observation.Fen
+                ? _predict(observation.Fen, observation.Move) : _expectedFen;
             if (predicted == null)
             {
                 RejectSuggestion(observation, "move is not legal for the confirmed FEN");
                 return;
             }
-            if (observation.Move.Length != 4)
-            {
-                Stop("promotion requires manual selection");
-                return;
-            }
             _expectedFen = predicted;
+            if (!AdvancePointer(observation, _source, now)) return;
             _rejectedSuggestion = null;
             _lastReplyObservation = "";
             _deadline = now.AddMilliseconds(80);
@@ -285,7 +354,127 @@ namespace ChessKit
             _attemptedPosition = Position(observation.Fen);
             _stage = Stage.SourceClicked;
             _log($"[AUTO] selected {observation.Move[..2]} (move={observation.Move}, flipped={observation.Flipped}); " +
-                $"source={_source}; target={_target}; board={observation.BoardBounds}; fen={observation.Fen}");
+                $"source={_source}; target={_target}; board={observation.BoardBounds}; fen={observation.Fen}; " +
+                $"delayMs={_delayMs}; complexity={_candidate.Complexity}; travelMs={(Timing.Smooth ? Timing.TravelMs : 0)}");
+        }
+
+        private static int PointerTolerance(AutoMoveObservation observation) =>
+            Math.Clamp(Math.Min(observation.BoardBounds.Width, observation.BoardBounds.Height) / 32, 8, 24);
+
+        private bool AdvancePointer(AutoMoveObservation observation, Point end, DateTime now)
+        {
+            if (!Timing.Smooth) return true;
+            if (_travelStarted == default)
+            {
+                _travelOrigin = _travelLast = _input.CursorPosition;
+                if (_travelOrigin == end) return true;
+                _travelStarted = now;
+                return false;
+            }
+            double elapsed = (now - _travelStarted).TotalMilliseconds;
+            if (elapsed < 0 || elapsed > Timing.TravelMs + 250)
+            {
+                FailMove("pointer travel interrupted");
+                return false;
+            }
+            double t = elapsed / Timing.TravelMs;
+            if (t >= 1)
+            {
+                _travelStarted = default;
+                return true;
+            }
+            // Smoothstep, driven by elapsed time, not the number of timer ticks.
+            double fraction = t * t * (3 - 2 * t);
+            int Interpolate(int from, int to) => (int)Math.Round(from + (to - from) * fraction);
+            var next = new Point(Interpolate(_travelOrigin.X, end.X), Interpolate(_travelOrigin.Y, end.Y));
+            if (next != _travelLast && !_input.TryMovePointer(observation, next))
+            {
+                FailMove("pointer travel failed: " + _input.FailureReason);
+                return false;
+            }
+            _travelLast = next;
+            return false;
+        }
+
+        private void AdvancePromotion(AutoMoveObservation? observation, DateTime now)
+        {
+            var pending = _candidate!;
+            if (observation != null && !SameBoard(pending, observation))
+            {
+                Stop("board geometry or orientation changed during promotion");
+                return;
+            }
+            if (IsConfirmedMove(observation))
+            {
+                CompleteMove(observation!);
+                return;
+            }
+            if (now >= _deadline)
+            {
+                Stop("promotion not confirmed; check the board before resuming");
+                return;
+            }
+            if (observation != null && observation.PositionSettled &&
+                Placement(observation.Fen) != Placement(_attemptedPosition) && Placement(observation.Fen) != Placement(_expectedFen))
+            {
+                _lastConfirmationObservation = observation.Fen;
+                Stop("promotion produced a different position; no retry sent");
+                return;
+            }
+            if (_pickerPrompted) return;
+            if (observation == null)
+            {
+                _pickerChoice = null;
+                // Wait out a missing snapshot only while focus, position and
+                // pointer are still safe. Never click using the old snapshot.
+                if (AutoPromote && now < _deadline.AddSeconds(-10) &&
+                    _input.IsReady(pending) && PointerNear(_input.CursorPosition, _target, PointerTolerance(pending)))
+                    return;
+                Prompt("board unavailable");
+                return;
+            }
+            if (now < _nextPickerCheck) return;
+            _nextPickerCheck = now.AddMilliseconds(65);
+            // An auto-queen site may already be updating the board. Never click
+            // by time alone. Once the user takes over, only observe the result.
+            if (AutoPromote && Position(observation.Fen) == _attemptedPosition &&
+                _input.IsReady(observation) && PointerNear(_input.CursorPosition, _target, PointerTolerance(observation)) &&
+                now < _deadline.AddSeconds(-10))
+            {
+                Point? match = _input.FindPromotionChoice(observation, _target);
+                if (match is Point point && point == _pickerChoice && observation.WindowBounds.Contains(point))
+                {
+                    if (!_input.IsReady(observation) || !PointerNear(_input.CursorPosition, _target, PointerTolerance(observation)))
+                    {
+                        Prompt("pointer or focus changed");
+                        return;
+                    }
+                    if (!_input.TryChoosePromotion(observation, _target, point))
+                    {
+                        Stop("promotion choice failed: " + _input.FailureReason);
+                        return;
+                    }
+                    _stage = Stage.AwaitingConfirmation;
+                    _deadline = now.AddSeconds(3);
+                    _log($"[AUTO] promotion {pending.Move}: selected verified choice at {point}");
+                    return;
+                }
+                _pickerChoice = match;
+                return;
+            }
+            Prompt(!AutoPromote ? "auto-promote off" : now >= _deadline.AddSeconds(-10) ? "picker not recognized" :
+                Position(observation.Fen) != _attemptedPosition ? "position changed" : "pointer or focus changed");
+
+            void Prompt(string reason)
+            {
+                _pickerPrompted = true;
+                string piece = char.ToLowerInvariant(pending.Move[4]) switch
+                {
+                    'q' => "queen", 'r' => "rook", 'b' => "bishop", _ => "knight"
+                };
+                _log($"[AUTO] promotion {pending.Move}: waiting for manual choice or board update ({reason})");
+                PromotionRequested?.Invoke($"Promotion: choose {piece} on {pending.Move[2..4]} if prompted");
+            }
         }
 
         private void Stop(string reason) => SetEnabled(false, reason);
@@ -296,6 +485,7 @@ namespace ChessKit
 
         private void RejectSuggestion(AutoMoveObservation observation, string reason)
         {
+            _travelStarted = default;
             // No input has been sent, so this is not a failed mouse attempt.
             // Quarantine this exact suggestion instead of disarming or retrying it.
             _rejectedSuggestion = observation;
@@ -329,6 +519,7 @@ namespace ChessKit
 
         private void FailMove(string reason)
         {
+            _travelStarted = default;
             if (Mode != AutoMoveMode.SemiAuto || _input.RequiresManualRecovery)
             {
                 Stop(reason);
@@ -376,6 +567,7 @@ namespace ChessKit
             string move = observation.Move;
             var board = observation.BoardBounds;
             if (board.Width < 80 || board.Height < 80 || move.Length is not (4 or 5) ||
+                (move.Length == 5 && (move[3] is not ('1' or '8') || !"qrbn".Contains(char.ToLowerInvariant(move[4])))) ||
                 !Square(move[0], move[1], out int fromFile, out int fromRank) ||
                 !Square(move[2], move[3], out int toFile, out int toRank) ||
                 (fromFile == toFile && fromRank == toRank)) return false;

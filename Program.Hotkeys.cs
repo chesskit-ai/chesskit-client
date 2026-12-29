@@ -446,11 +446,91 @@ partial class Program
 #endif
     }
 
+    // Sample before board scans. Only an in-board gesture with legal endpoints
+    // can retire a paint early; it is never evidence for changing the FEN/turn.
+    private sealed record BoardPress(IntPtr Window, OpenCvSharp.Rect Board, string Fen, bool Flipped, int Square);
+    private static BoardPress? _boardPress, _selectedSource;
+    private sealed record ManualDrop(BoardPress From, int To)
+    {
+        public int ScreenFrom => From.Flipped ? 63 - From.Square : From.Square;
+        public int ScreenTo => From.Flipped ? 63 - To : To;
+    }
+    private static ManualDrop? _manualDrop;
+    private static bool _boardLeftDown;
+    private static DateTime _localReleaseSettleUntilUtc;
+    private static DateTime _unchangedReleaseFrameUtc;
+
+    private static void ObserveBoardPointer(bool leftDown, bool rightDown, Point cursor)
+    {
+        bool changed = leftDown != _boardLeftDown;
+        _boardLeftDown = leftDown;
+        if (rightDown || (changed && leftDown)) _manualDrop = null;
+        if (rightDown || _currentFenIsAnalysisBoard || !_continuousAnalysisEnabled ||
+            _orientationPromptVisible || _autoMoveController?.HasPendingInput == true ||
+            _lastTrackedBox is not { Width: >= 8, Height: >= 8 } board ||
+            IsTrackedWindowResizeSettling() || IsExternalBoardGeometryUnstable() || string.IsNullOrEmpty(_currentFEN))
+        {
+            _boardPress = _selectedSource = null;
+            return;
+        }
+        if (!changed) return;
+        int x = cursor.X - board.X, y = cursor.Y - board.Y;
+        if (x < 0 || y < 0 || x >= board.Width || y >= board.Height)
+        {
+            _boardPress = _selectedSource = null;
+            return;
+        }
+        bool flipped = GetEffectiveBoardFlipped(_currentFEN);
+        int square = y * 8 / board.Height * 8 + x * 8 / board.Width;
+        if (flipped) square = 63 - square;
+        var point = new BoardPress(_trackedHwnd, board, ApplyInferredExternalTurnToFen(_currentFEN), flipped, square);
+        if (leftDown)
+        {
+            _boardPress = point;
+            return;
+        }
+        var start = _boardPress;
+        _boardPress = null;
+        var from = start?.Square == square ? _selectedSource : start;
+        _selectedSource = null;
+        if (start == null || start != (point with { Square = start.Square })) return;
+
+        char side = FenText.GetSideToMove(point.Fen) ?? 'w';
+        if (from != null && from.Square != square && from == (point with { Square = from.Square }) &&
+            IsLegalArrowMoveForSideToMove(point.Fen, side, from.Square % 8, 7 - from.Square / 8,
+                square % 8, 7 - square / 8))
+        {
+            if (_awaitingRawBoardConfirmation)
+            {
+                // Another legal gesture while the previous one is unresolved.
+                // Do not let samples collected before this retry restore the arrows.
+                StartReleaseGuard(50);
+                ArrowTimeline.Log("ARROW_HOLD_RETRY", fen: _currentFEN);
+            }
+            else if (_showingMoves || _analysisInProgress ||
+                _currentMoveArrows is { Count: > 0 } || DateTime.UtcNow < _externalArrowHoldUntilUtc)
+            {
+                HideUntilBoardConfirmation("local move release", 50);
+            }
+            if (_awaitingRawBoardConfirmation && _mouseButtonWasDown && _pendingFenCandidateCount == 0)
+                _manualDrop = new(from, square);
+            return;
+        }
+        if (start.Square != square || from == point) return;
+        var cells = FenText.ExpandBoardPosition(GetBoardPosition(point.Fen));
+        if (cells.Length == 64 && cells[square] != '.' && char.IsUpper(cells[square]) == (side == 'w'))
+            _selectedSource = point;
+    }
+
     private static bool ShouldPauseFenDetectionForMouseInteraction()
     {
         bool leftDown = MouseInput.IsMouseButtonDown(0x01);
         bool rightDown = MouseInput.IsMouseButtonDown(0x02);
-        bool isMouseDown = leftDown || rightDown;
+        return UpdateFenMousePause(leftDown || rightDown);
+    }
+
+    private static bool UpdateFenMousePause(bool isMouseDown)
+    {
         var now = DateTime.UtcNow;
         int postMouseReleaseDelayMs = GetFenPostMouseReleaseDelayMs();
 
@@ -473,11 +553,20 @@ partial class Program
         if (_mouseButtonWasDown)
         {
             _mouseButtonWasDown = false;
+            _recentMouseInteractionUntilUtc = now.AddMilliseconds(_moverInferenceMouseGuardMs);
+            _suppressOptimisticFenAfterMouseUntilUtc = now.AddMilliseconds(_localMouseOptimisticFenSuppressMs);
+            // A synchronous upload of the drop frame would block capture for
+            // an entire round trip while local recognition is still suppressed.
+            if (_manualDrop != null && _awaitingRawBoardConfirmation &&
+                _autoMoveController?.HasPendingInput != true)
+            {
+                postMouseReleaseDelayMs = Math.Max(postMouseReleaseDelayMs, _localMouseOptimisticFenSuppressMs);
+                _fenDetectionPausedUntilUtc = now.AddMilliseconds(postMouseReleaseDelayMs);
+                ArrowTimeline.Log("LOCAL_RESAMPLE", ms: postMouseReleaseDelayMs);
+            }
             ArrowTimeline.Log("FEN_RESUME", reason: "mouse up", ms: postMouseReleaseDelayMs);
             Log($"[INPUT] Mouse button up - waiting {postMouseReleaseDelayMs}ms before FEN detection");
             RefreshDebugView("Mouse button up - waiting for board to settle");
-            _recentMouseInteractionUntilUtc = now.AddMilliseconds(_moverInferenceMouseGuardMs);
-            _suppressOptimisticFenAfterMouseUntilUtc = now.AddMilliseconds(_localMouseOptimisticFenSuppressMs);
             BeginTransitionNoiseGuard(GetPostInteractionNoiseIgnoreMs());
         }
 
@@ -602,7 +691,7 @@ partial class Program
             {
                 ArrowTimeline.Log("ARROW_CLEARED", fen: _currentFEN, reason: "position change (no hold)");
             }
-            ClearExternalArrows(reason: "position change");
+            ClearExternalArrows(reason: "position change", clearSurface: _awaitingRawBoardConfirmation);
         }
     }
 
@@ -634,20 +723,84 @@ partial class Program
 
         _pendingRawHideSinceUtc = DateTime.MinValue;
         if (_showingMoves)
+            HideUntilBoardConfirmation("raw board change unconfirmed (fuse)", 0);
+    }
+
+    private static void StartReleaseGuard(int probeDelayMs)
+    {
+        _manualDrop = null;
+        _pendingRawHideSinceUtc = DateTime.MinValue;
+        _nextRawConfirmationProbeMs = Environment.TickCount64 + probeDelayMs;
+        _nextDisagreementResyncMs = 0;
+        _localReleaseSettleUntilUtc = probeDelayMs > 0 ? DateTime.UtcNow.AddMilliseconds(100) : DateTime.MinValue;
+        _unchangedReleaseFrameUtc = DateTime.MinValue;
+    }
+
+    private static void HideUntilBoardConfirmation(string reason, int probeDelayMs)
+    {
+        StartReleaseGuard(probeDelayMs);
+        _awaitingRawBoardConfirmation = true;
+        CancelPendingAnalysis(reason);
+        ClearDisplayedArrowsForPositionChange(allowHoldForPendingSwap: false);
+        ArrowTimeline.Log("ARROW_HIDE_PENDING", fen: _currentFEN, reason: reason);
+    }
+
+    private static void ReleaseConfirmedBoardHold()
+    {
+        _manualDrop = null;
+        _pendingRawHideSinceUtc = DateTime.MinValue;
+        _externalRawBoardChangeSettleUntilUtc = DateTime.MinValue;
+        _localReleaseSettleUntilUtc = DateTime.MinValue;
+        _unchangedReleaseFrameUtc = DateTime.MinValue;
+        _awaitingRawBoardConfirmation = false;
+        _nextDisagreementResyncMs = 0;
+    }
+
+    private static long _nextDisagreementResyncMs;
+
+    // Sample time, not response time: a slow round trip does not turn a
+    // pre-animation capture into evidence that the player cancelled the move.
+    private static bool TryReleaseSameBoardHold(DateTime capturedAt, BoardVisionDetector.BoardDiffInfo? diff)
+    {
+        bool sourceGone = diff?.ChangedSquareDetails.Any(square => square.LostPieceDetail) == true;
+        // The fuse protects against an unresolved move, not a slow same-board
+        // reply. Disarm it even if we still need a later capture for rebasing.
+        if (_pendingRawHideSinceUtc != DateTime.MinValue && !_awaitingRawBoardConfirmation &&
+            diff != null && !sourceGone)
         {
-            // Cancel any in-flight analysis BEFORE hiding, exactly like the
-            // minimize handler: the position has visibly changed but not yet
-            // confirmed, so an analysis started for the PRE-change position
-            // can complete after this hide and briefly repaint its stale
-            // arrows - the "removed, returns for a split second" blip.
-            try
-            {
-                CancelPendingAnalysis("raw board change unconfirmed (fuse)");
-            }
-            catch { }
-            ClearDisplayedArrowsForPositionChange(allowHoldForPendingSwap: false);
-            LogDiag("ARROWS", "cleared arrows: raw board change unconfirmed after fuse");
+            ArrowTimeline.Log("RAW_HIDE_DISARMED", reason: "same pieces", count: diff.ChangedSquares);
+            _pendingRawHideSinceUtc = DateTime.MinValue;
         }
+        if (!_currentFenIsAnalysisBoard && capturedAt < _externalRawBoardChangeSettleUntilUtc &&
+            diff is not { ChangedSquares: 0 })
+            return false;
+        if (_awaitingRawBoardConfirmation && _localReleaseSettleUntilUtc != DateTime.MinValue)
+        {
+            if (sourceGone || capturedAt < _localReleaseSettleUntilUtc)
+            {
+                _unchangedReleaseFrameUtc = DateTime.MinValue;
+                if (sourceGone && capturedAt >= _localReleaseSettleUntilUtc && _nextDisagreementResyncMs == 0)
+                    _nextDisagreementResyncMs = Environment.TickCount64 + 150;
+                return false;
+            }
+            _nextDisagreementResyncMs = 0;
+            if (_unchangedReleaseFrameUtc == DateTime.MinValue)
+                _unchangedReleaseFrameUtc = capturedAt;
+            // Only the *old* position waits. A changed placement bypasses
+            // this path. Give a rejected drag time for a second click.
+            if (_boardLeftDown || _mouseButtonWasDown ||
+                capturedAt < _unchangedReleaseFrameUtc.AddMilliseconds(90) ||
+                capturedAt < _localReleaseSettleUntilUtc.AddMilliseconds(750))
+            {
+                _nextRawConfirmationProbeMs = Environment.TickCount64 +
+                    Math.Clamp((long)(_localReleaseSettleUntilUtc.AddMilliseconds(750) - DateTime.UtcNow).TotalMilliseconds, 0, 750);
+                return false;
+            }
+            ArrowTimeline.Log("ARROW_HOLD_RELEASED", fen: _currentFEN, reason: "unchanged after release",
+                ms: (capturedAt - _unchangedReleaseFrameUtc).TotalMilliseconds);
+        }
+        ReleaseConfirmedBoardHold();
+        return true;
     }
 
     /// <summary>
@@ -673,7 +826,7 @@ partial class Program
             string key = AnalysisResultUtil.SpeculativePrefetchKeyFromFen(pendingSwapFen);
             return !string.IsNullOrEmpty(key) &&
                    _speculativePrefetchCache.TryGetValue(key, out var entry) &&
-                   entry != null &&
+                   CanUsePrediction(entry, pendingSwapFen) &&
                    (DateTime.UtcNow - entry.StoredUtc).TotalMilliseconds <= SpeculativePrefetchTtlMs;
         }
         catch
@@ -712,6 +865,7 @@ partial class Program
         }
 
         DateTime holdStartUtc = nowUtc;
+        int heldGeneration = Volatile.Read(ref _arrowDisplayGeneration);
         _externalArrowHoldStartUtc = nowUtc;
         _externalArrowHoldUntilUtc = nowUtc.AddMilliseconds(ExternalArrowSwapGraceMs);
         ArrowTimeline.Log("ARROW_HOLD", fen: _currentFEN, reason: "position change - awaiting remote result");
@@ -748,7 +902,7 @@ partial class Program
                     if (_lastExternalArrowResultReadyUtc > holdStartUtc && CanDisplayArrowsForCurrentState())
                         return;
                     ArrowTimeline.Log("ARROW_HOLD_EXPIRED", fen: _currentFEN, ms: ExternalArrowSwapGraceMs);
-                    overlay.HideArrows(Volatile.Read(ref _arrowDisplayGeneration));
+                    overlay.HideArrows(heldGeneration);
                 }));
             }
             catch
@@ -758,8 +912,30 @@ partial class Program
         });
     }
 
-    private static void ClearStaleExternalArrowsOnRawBoardChange(int changedSquares)
+    private static bool HasVacatedMoveSource(BoardVisionDetector.BoardDiffInfo diff)
     {
+        if (diff.ChangedSquares is < 2 or > 8 || string.IsNullOrEmpty(_currentFEN)) return false;
+        bool flip = GetEffectiveBoardFlipped(_currentFEN);
+        foreach (var source in diff.ChangedSquareDetails)
+        {
+            if (!source.LostPieceDetail) continue;
+            int file = flip ? 7 - source.File : source.File;
+            int rank = flip ? source.RankFromTop : 7 - source.RankFromTop;
+            string fen = ApplyInferredExternalTurnToFen(_currentFEN);
+            char side = FenText.GetSideToMove(fen) ?? 'w';
+            foreach (var target in diff.ChangedSquareDetails)
+            {
+                if (target == source || target.LostPieceDetail) continue;
+                if (IsLegalArrowMoveForSideToMove(fen, side, file, rank, flip ? 7 - target.File : target.File,
+                    flip ? target.RankFromTop : 7 - target.RankFromTop)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static void ClearStaleExternalArrowsOnRawBoardChange(BoardVisionDetector.BoardDiffInfo diff)
+    {
+        int changedSquares = diff.ChangedSquares;
         if (changedSquares < 2 ||
             _currentFenIsAnalysisBoard ||
             !_continuousAnalysisEnabled ||
@@ -789,6 +965,15 @@ partial class Program
         if (!hasDisplayedOrCachedArrows)
             return;
 
+        // A short click may fall between polls. Retire only the paint; the
+        // normal confirmation path still owns turn, placement and recovery.
+        if (_showingMoves && !_awaitingRawBoardConfirmation && !IsExternalBoardGeometryUnstable() &&
+            HasVacatedMoveSource(diff))
+        {
+            HideUntilBoardConfirmation("vacated move source", 50);
+            return;
+        }
+
         DateTime now = DateTime.UtcNow;
         int clearCooldownMs = BlitzRawBoardChangeArrowClearCooldownMs;
         if (now < _lastRawBoardChangeArrowClearUtc.AddMilliseconds(clearCooldownMs))
@@ -803,7 +988,7 @@ partial class Program
             return;
         }
 
-        // Do not hide/abort on raw pixels alone. Streamed boards and live
+        // Keep ambiguous changes on the fuse. Streamed boards and live
         // mouse drags can change several squares without a real committed
         // move: the hand lifts a piece, hovers it, then puts it back. Hiding
         // here caused the Release-build "blink in place" experience because
@@ -891,12 +1076,11 @@ partial class Program
         _externalArrowHoldUntilUtc = DateTime.MinValue;
         ResetCoachOverlayStability();
         Interlocked.Increment(ref _arrowRenderToken);
-        Interlocked.Increment(ref _arrowDisplayGeneration);
+        int generation = Interlocked.Increment(ref _arrowDisplayGeneration);
         _showingMoves = false;
         ClearExternalOverlayArrowMemory();
         if (_overlay != null)
         {
-            int generation = _arrowDisplayGeneration;
             Action clearAction = () =>
             {
                 bool keepFreeLimitWatermark =
@@ -904,7 +1088,6 @@ partial class Program
                     IsFreeExternalAnalysisLimitReached() &&
                     CanDrawExternalBoardOverlay();
                 _overlay.HideArrows(generation, preserveFreeLimitWatermark: keepFreeLimitWatermark);
-                _showingMoves = false;
             };
 
             if (_overlay.InvokeRequired)
@@ -923,7 +1106,7 @@ partial class Program
         }
     }
 
-    private static void ClearExternalArrows(bool preserveFreeLimitWatermark = false, string? reason = null)
+    private static void ClearExternalArrows(bool preserveFreeLimitWatermark = false, string? reason = null, bool clearSurface = false)
     {
         if (_showingMoves || _externalArrowHoldUntilUtc != DateTime.MinValue)
         {
@@ -932,18 +1115,16 @@ partial class Program
         _externalArrowHoldUntilUtc = DateTime.MinValue;
         ResetCoachOverlayStability();
         Interlocked.Increment(ref _arrowRenderToken);
-        Interlocked.Increment(ref _arrowDisplayGeneration);
+        int generation = Interlocked.Increment(ref _arrowDisplayGeneration);
         _showingMoves = false;
         ClearExternalOverlayArrowMemory();
         if (_overlay != null)
         {
-            int generation = _arrowDisplayGeneration;
             Action clearAction = () =>
             {
                 bool keepFreeLimitWatermark = preserveFreeLimitWatermark ||
                     (BuildLimits.IsFreeEdition && IsFreeExternalAnalysisLimitReached() && CanDrawExternalBoardOverlay());
-                _overlay.HideArrows(generation, preserveFreeLimitWatermark: keepFreeLimitWatermark);
-                _showingMoves = false;
+                _overlay.HideArrows(generation, preserveFreeLimitWatermark: keepFreeLimitWatermark, clearSurface: clearSurface);
             };
 
             if (_overlay.InvokeRequired)

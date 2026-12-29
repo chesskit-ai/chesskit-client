@@ -128,7 +128,19 @@ partial class Program
             return;
         }
 
-        if (_trackedHwnd != IntPtr.Zero &&
+        if (GridActive)
+        {
+            if (!_hasLastToolbarPosition || _lastToolbarPositionUsedWindow || boardRect != _lastToolbarPositionRect)
+            {
+                _lastToolbarPositionRect = boardRect;
+                _lastToolbarPositionUsedWindow = false;
+                _hasLastToolbarPosition = true;
+                var area = Rectangle.FromLTRB(_lastWindowRect.Left, _lastWindowRect.Top,
+                    _lastWindowRect.Right, _lastWindowRect.Bottom);
+                _settingsToolbar.UpdateGridPosition(trackedBox, _gridBoards, area.IsEmpty ? _gridBounds : area);
+            }
+        }
+        else if (_trackedHwnd != IntPtr.Zero &&
             WindowTracker.TryGetWindowRect(_trackedHwnd, out var windowRect))
         {
             var toolbarRect = new Rectangle(
@@ -279,6 +291,19 @@ partial class Program
                _boardRelativeInWindow.Height > 0.02f &&
                _boardRelativeInWindow.Width < 1.2f &&
                _boardRelativeInWindow.Height < 1.2f;
+    }
+
+    private static Rect RestoreTrackedGeometry(WindowTracker.RECT restored)
+    {
+        // Compare with the pre-minimize size, before publishing the new window.
+        bool resized = WindowTracker.WindowSizeChanged(_lastWindowRect, restored);
+        TranslateGridWithWindow(restored);
+        var projected = ProjectTrackedBoardRect(restored, preferScaledProjection: resized);
+        _lastTrackedBox = projected;
+        _lastWindowRect = restored;
+        _boardHistory.Clear();
+        _lastOverlayPositionRect = Rectangle.Empty;
+        return projected;
     }
 
     private static Rect ProjectTrackedBoardRect(WindowTracker.RECT windowRect, bool preferScaledProjection)
@@ -470,7 +495,8 @@ partial class Program
 
             if (foregroundProbeSkippedForBudget)
             {
-                int retryMs = Math.Clamp(BoardVisionDetector.GetBoardDetectionCooldownRemainingMs(foregroundBoardDetectionMinInterval) + 75, 250, 20000);
+                // Local grid discovery is independent of the remote image budget.
+                int retryMs = Math.Clamp(BoardVisionDetector.GetBoardDetectionCooldownRemainingMs(foregroundBoardDetectionMinInterval) + 75, 250, 1500);
                 _foregroundBoardProbeBudgetBackoffUntilUtc = DateTime.UtcNow.AddMilliseconds(retryMs);
                 if (_diagLoggingEnabled)
                 {
@@ -584,7 +610,7 @@ partial class Program
         if (_currentFenIsAnalysisBoard || IsActiveAnalysisBoardFen(_currentFEN))
             return false;
 
-        if (ScreenCapture.IsCaptureUnavailable)
+        if (ScreenCapture.IsCaptureUnavailable || (GridActive && _gridCropLost))
             return true;
 
         if (_trackedHwnd == IntPtr.Zero || !_lastTrackedBox.HasValue)
@@ -744,28 +770,9 @@ partial class Program
 
     private static bool IsChessKitOwnedWindow(IntPtr hwnd)
     {
-        return IsFormHandle(hwnd, _overlay) ||
-               IsFormHandle(hwnd, _evalBar) ||
-               IsFormHandle(hwnd, _engineLines) ||
-               IsFormHandle(hwnd, _settingsToolbar) ||
-               IsFormHandle(hwnd, _analysisBoardForm) ||
-               IsFormHandle(hwnd, _gameAnalysisForm) ||
-               IsFormHandle(hwnd, _debugHudPresenter.Form);
-    }
-
-    private static bool IsFormHandle(IntPtr hwnd, Form? form)
-    {
-        if (hwnd == IntPtr.Zero || form == null || form.IsDisposed || !form.IsHandleCreated)
-            return false;
-
-        try
-        {
-            return form.Handle == hwnd;
-        }
-        catch
-        {
-            return false;
-        }
+        if (hwnd == IntPtr.Zero) return false;
+        GetWindowThreadProcessId(hwnd, out int processId);
+        return processId == Environment.ProcessId;
     }
 
     private static bool TryDetectExternalBoardInWindow(
@@ -797,12 +804,6 @@ partial class Program
             return false;
         }
 
-        if (!BoardVisionDetector.IsBoardDetectionUploadReady(boardDetectionMinIntervalMs))
-        {
-            detectionSkippedForBudget = true;
-            return false;
-        }
-
         Rectangle requestedCaptureRegion = new Rectangle(windowRect.Left, windowRect.Top, windowRect.Width, windowRect.Height);
         try
         {
@@ -815,6 +816,26 @@ partial class Program
 
             MaskAnalysisBoardRegion(frame, captureRegion);
             System.Drawing.Point mouse = Control.MousePosition;
+            var boards = VisibleGridBoards(frame, captureRegion, hwnd);
+            if (boards.Length > 1 && BoardGrid.Nearest(boards, mouse) is Rect nearest)
+            {
+                if (!TryCapturePlausibleExternalBoardCandidate(nearest, "grid acquisition", out detectedFen,
+                        out detectedBoardSnapshot, forceFullFrame: true)) return false;
+                if (!GridTargetStillCurrent(hwnd, requestedCaptureRegion, boards, nearest))
+                {
+                    detectedBoardSnapshot?.Dispose();
+                    detectedBoardSnapshot = null;
+                    return false;
+                }
+                RememberGrid(hwnd, requestedCaptureRegion, boards);
+                boardRect = nearest;
+                return true;
+            }
+            if (!BoardVisionDetector.IsBoardDetectionUploadReady(boardDetectionMinIntervalMs))
+            {
+                detectionSkippedForBudget = true;
+                return false;
+            }
             var preferredPoint = new System.Drawing.Point(
                 mouse.X - captureRegion.X,
                 mouse.Y - captureRegion.Y);
@@ -858,6 +879,7 @@ partial class Program
                 return false;
             }
 
+            RememberGrid(hwnd, requestedCaptureRegion, boards);
             boardRect = screenBoard;
             return true;
         }
@@ -961,33 +983,165 @@ partial class Program
         return false;
     }
 
-    private static bool ShouldScanForBoardNearMouse(WindowTracker.RECT trackedWindowRect)
-    {
-        if (!_lastTrackedBox.HasValue || _trackedHwnd == IntPtr.Zero)
-            return false;
+    private static bool GridActive => _gridWindow != IntPtr.Zero && _gridWindow == _trackedHwnd && _gridBoards.Length > 1;
 
-        System.Drawing.Point mouse = Control.MousePosition;
-        if (mouse.X < trackedWindowRect.Left || mouse.X > trackedWindowRect.Right ||
-            mouse.Y < trackedWindowRect.Top || mouse.Y > trackedWindowRect.Bottom)
+    private static Rect[] VisibleGridBoards(Mat frame, Rectangle capture, IntPtr hwnd) =>
+        BoardGrid.Find(frame, capture.Location)
+            .Where(b => !ShouldIgnoreDetectedAnalysisBoard(b) && WindowTracker.ResolveTopLevelWindow(b) == hwnd &&
+                !WindowTracker.IsBoardObscured(hwnd, b)).ToArray();
+
+    private static void TranslateGridWithWindow(WindowTracker.RECT window)
+    {
+        if (!GridActive || window.Width != _gridBounds.Width || window.Height != _gridBounds.Height)
+            return;
+        int dx = window.Left - _gridBounds.Left, dy = window.Top - _gridBounds.Top;
+        if (dx == 0 && dy == 0) return;
+        if (_lastTrackedBox is Rect active && _gridBoards.Contains(active))
+            _lastTrackedBox = new Rect(active.X + dx, active.Y + dy, active.Width, active.Height);
+        _gridBounds.Offset(dx, dy);
+        _gridBoards = Array.ConvertAll(_gridBoards, b => new Rect(b.X + dx, b.Y + dy, b.Width, b.Height));
+        _gridFocus.Cancel();
+        _gridRejected = null;
+        _hasLastToolbarPosition = false;
+    }
+
+    private static void RememberGrid(IntPtr hwnd, Rectangle bounds, Rect[] boards)
+    {
+        if (hwnd != _gridWindow || bounds != _gridBounds || !_gridBoards.SequenceEqual(boards))
         {
+            _gridFocus.Cancel();
+            _gridRejected = null;
+            _hasLastToolbarPosition = false;
+        }
+        _gridBounds = bounds;
+        _gridBoards = boards;
+        _gridWindow = hwnd;
+        _gridScannedAt = Environment.TickCount64;
+        _gridMisses = 0;
+        _gridCropLost = false;
+    }
+
+    private static bool GridTargetStillCurrent(IntPtr hwnd, Rectangle bounds, Rect[] boards, Rect target)
+    {
+        return !_menuExpanded && !ShouldPauseFenDetectionForObstructingUi() && _isTracking &&
+            WindowTracker.GetForegroundWindow() == hwnd && WindowTracker.IsTrackable(hwnd) &&
+            WindowTracker.TryGetWindowRect(hwnd, out var current) &&
+            bounds == Rectangle.FromLTRB(current.Left, current.Top, current.Right, current.Bottom) &&
+            !WindowTracker.IsBoardObscured(hwnd, target) &&
+            BoardGrid.Nearest(boards, Control.MousePosition, target) == target;
+    }
+
+    // Only the tracking loop owns the board map. A pointer move costs a
+    // distance check, not a screen capture, server request or engine search.
+    private static bool TrackGridFocus(WindowTracker.RECT window, bool layoutChanged)
+    {
+        var hwnd = _trackedHwnd;
+        if (_lastTrackedBox is not Rect active || hwnd == IntPtr.Zero || _menuExpanded || ShouldPauseFenDetectionForObstructingUi() ||
+            _currentFenIsAnalysisBoard || WindowTracker.GetForegroundWindow() != hwnd)
+        {
+            _gridFocus.Cancel();
             return false;
         }
+        var bounds = Rectangle.FromLTRB(window.Left, window.Top, window.Right, window.Bottom);
+        var mouse = Control.MousePosition;
+        bool inside = bounds.Contains(mouse);
+        long now = Environment.TickCount64;
+        bool multi = GridActive;
+        bool outsideBoard = BoardGrid.Distance(active, mouse) > 0;
+        bool pointerAvailable = inside && (multi || outsideBoard) && _autoMoveController?.Enabled != true &&
+            !MouseInput.IsMouseButtonDown(1) && !MouseInput.IsMouseButtonDown(2) &&
+            !(_settingsToolbar?.Visible == true && _settingsToolbar.Bounds.Contains(mouse));
+        if (!pointerAvailable) _gridFocus.Cancel();
+        bool refresh = layoutChanged || _gridWindow != hwnd || _gridBounds != bounds ||
+            now - _gridScannedAt >= (multi ? 1200 : inside && outsideBoard ? 1800 : 12000) ||
+            (pointerAvailable && _gridFocus.NeedsPreviewScan(_gridBoards, mouse, now, _gridScannedAt));
+        if (refresh)
+        {
+            using var bitmap = ScreenCapture.CaptureRegionGdi(bounds, out var capture);
+            if (capture.IsEmpty) return false;
+            using var frame = BitmapConverter.ToMat(bitmap);
+            MaskAnalysisBoardRegion(frame, capture);
+            var boards = VisibleGridBoards(frame, capture, hwnd);
+            // Confirm missing tiles before treating animation as a scroll or removal.
+            if (multi && !_gridCropLost && (!boards.Contains(active) || boards.Length < 2) &&
+                _gridBounds == bounds && ++_gridMisses < 2)
+            {
+                _gridScannedAt = now - 950;
+                _gridFocus.Cancel();
+                return true;
+            }
+            if (multi && !boards.Contains(active))
+            {
+                // A reflow can move every tile at once. Validate the new crop
+                // before transferring the toolbar, without an intervening undock.
+                bool pinned = _autoMoveController?.Enabled == true;
+                if (pinned)
+                {
+                    try { _overlay?.BeginInvoke(new Action(() => _autoMoveController?.SetEnabled(false, "grid layout changed"))); }
+                    catch (InvalidOperationException) { }
+                }
+                if (!_gridCropLost)
+                    ResetExternalBoardAnalysisForBoardSwitch("grid layout changed");
+                if (!pinned && boards.Length > 0 && !MouseInput.IsMouseButtonDown(1) && !MouseInput.IsMouseButtonDown(2) &&
+                    BoardGrid.Nearest(boards, Control.MousePosition) is Rect replacement &&
+                    TrySelectGridBoard(hwnd, window, bounds, boards, active, replacement, "grid reflow"))
+                    return true;
+                HandleBoardContentLostInHealthyWindow();
+                RememberGrid(hwnd, bounds, boards);
+                return true;
+            }
+            RememberGrid(hwnd, bounds, boards);
+        }
+        if (!GridActive) return false;
+        bool ownsTile = _gridBoards.Contains(active);
+        if (!pointerAvailable) return ownsTile;
 
-        Rect tracked = _lastTrackedBox.Value;
-        Rectangle focusArea = Rectangle.Inflate(
-            new Rectangle(tracked.X, tracked.Y, tracked.Width, tracked.Height),
-            Math.Max(32, tracked.Width / 10),
-            Math.Max(32, tracked.Height / 10));
+        if (_gridFocus.Poll(_gridBoards, active, mouse, now) is not Rect next ||
+            (next == _gridRejected && now < _gridRetryAt)) return ownsTile;
 
-        if (focusArea.Contains(mouse))
+        return TrySelectGridBoard(hwnd, window, bounds, _gridBoards, active, next, "mouse board switch") || ownsTile;
+    }
+
+    private static bool TrySelectGridBoard(IntPtr hwnd, WindowTracker.RECT window, Rectangle bounds, Rect[] boards,
+        Rect active, Rect next, string reason)
+    {
+        if (WindowTracker.ResolveTopLevelWindow(next) != hwnd || WindowTracker.IsBoardObscured(hwnd, next) ||
+            !TryCapturePlausibleExternalBoardCandidate(next, reason, out var fen, out var snapshot,
+                forceFullFrame: true))
+        {
+            _gridRejected = next;
+            _gridRetryAt = Environment.TickCount64 + 900;
+            _gridScannedAt = Environment.TickCount64 - 1200;
             return false;
+        }
+        using (snapshot)
+        {
+            if (_trackedHwnd != hwnd || _lastTrackedBox != active || _autoMoveController?.Enabled == true ||
+                !GridTargetStillCurrent(hwnd, bounds, boards, next) || MouseInput.IsMouseButtonDown(1) ||
+                MouseInput.IsMouseButtonDown(2) || (boards == _gridBoards &&
+                _settingsToolbar?.Visible == true && _settingsToolbar.Bounds.Contains(Control.MousePosition)))
+            {
+                _gridFocus.Cancel();
+                return false;
+            }
+            _gridRejected = null;
+            _gridFocus.Cancel();
+            if (boards != _gridBoards) RememberGrid(hwnd, bounds, boards);
+            SwitchTrackedExternalWindow(hwnd, next, window, reason, fen, snapshot);
+            LogDiag("WINTRACK", $"grid focus {_gridBoards.Length} boards: {active.X},{active.Y} -> {next.X},{next.Y} {next.Width}px");
+            return true;
+        }
+    }
 
-        DateTime now = DateTime.UtcNow;
-        if ((now - _lastMouseFocusScanUtc).TotalMilliseconds < _mouseFocusBoardScanCooldownMs)
-            return false;
+    private static bool GridCropDisappeared(Mat frame, Rect tile)
+    {
+        if (!GridActive || !_gridBoards.Contains(tile) ||
+            BoardGrid.StillVisible(frame, new Rect(0, 0, tile.Width, tile.Height))) return false;
 
-        _lastMouseFocusScanUtc = now;
-        _lastMouseFocusScanPoint = mouse;
+        _gridCropLost = true;
+        _gridFocus.Cancel();
+        _gridScannedAt = Environment.TickCount64 - 1100;
+        ResetExternalBoardAnalysisForBoardSwitch("grid crop disappeared");
         return true;
     }
 
@@ -998,10 +1152,9 @@ partial class Program
             LogDiag("WINTRACK", $"clearing external analysis for {reason}");
         }
 
-        try { CancelPendingAnalysis(reason); } catch { }
+        InvalidateExternalBoardOutput(reason);
         CancelStaticLastMoveHighlightInitialHold();
 
-        Interlocked.Increment(ref _arrowDisplayGeneration);
         _currentMoveArrows = null;
         _lastAnalysisVariations = null;
         _lastArrowSourceFEN = "";
@@ -1012,6 +1165,16 @@ partial class Program
         _externalOrientationLockedForCurrentGame = false;
         _externalTrackedPositionCount = 0;
         _orientationConfirmStreakCount = 0;
+        _orientationCoordGraceBoard = "";
+        _orientationCoordGraceUntilUtc = DateTime.MinValue;
+        _inferredSideToMove = 'w';
+        _pendingMinorBoardOffset = null;
+        _lastCurrentExternalBoardObservationUtc = DateTime.MinValue;
+        _externalBoardGeometryUnstableUntilUtc = DateTime.MinValue;
+        ResetExternalConsensus();
+        ResetOutOfTurnCandidate();
+        ClearOptimisticCorrectionState();
+        ClearAcceptedExternalBoardSwitch();
         _invalidFenFrames = 0;
         ClearDisplayedArrowDepthMemory();
         ResetBlitzAutoDetection($"board switch: {reason}");
@@ -1203,7 +1366,11 @@ partial class Program
 
         ClearForegroundNoBoardOverlayHold($"tracking foreground board ({reason})");
 
-        if (windowChanged)
+        if (!windowChanged && _lastTrackedBox is Rect oldBoard && oldBoard != boardRect)
+        {
+            ResetExternalBoardAnalysisForBoardSwitch(reason);
+        }
+        else if (windowChanged)
         {
             try { CancelPendingAnalysis($"external window switched ({reason})"); } catch { }
             CancelStaticLastMoveHighlightInitialHold();
@@ -1248,7 +1415,8 @@ partial class Program
         ResetGeometryDriftState();
 
         ShowOverlaysForTrackedWindow();
-        _settingsToolbar?.UpdateWindowPosition(new Rectangle(windowRect.Left, windowRect.Top, windowRect.Width, windowRect.Height));
+        _hasLastToolbarPosition = false;
+        UpdateTrackedSurfaceGeometry(boardRect);
         PrimeTrackedExternalFenFromProbe(boardRect, initialRawFen, initialBoardSnapshot, reason);
         RefreshDebugView("Foreground board selected");
     }
@@ -1398,6 +1566,9 @@ partial class Program
             if (!boardRect.HasValue || ShouldIgnoreDetectedAnalysisBoard(boardRect.Value))
                 return false;
 
+            // A foreground probe may have already acquired the grid while the
+            // background prime was waiting for vision.
+            if (GridActive) return true;
             _analysisTargetIsAnalysisBoard = false;
             _currentFenIsAnalysisBoard = false;
             _boardLostFrames = 0;
@@ -1496,7 +1667,7 @@ partial class Program
         return ok;
     }
 
-    private static bool TryCapturePlausibleExternalBoardCandidate(Rect boardRect, string source, out string fen, out Mat? boardSnapshot)
+    private static bool TryCapturePlausibleExternalBoardCandidate(Rect boardRect, string source, out string fen, out Mat? boardSnapshot, bool forceFullFrame = false)
     {
         fen = "";
         boardSnapshot = null;
@@ -1543,7 +1714,9 @@ partial class Program
             }
 
             var localBoardRect = new Rect(actualLocalX, actualLocalY, boardRect.Width, boardRect.Height);
-            fen = _detector.ProcessBoard(frame, localBoardRect, false);
+            if (forceFullFrame && !BoardGrid.StillVisible(frame, localBoardRect))
+                return false;
+            fen = _detector.ProcessBoard(frame, localBoardRect, false, forceFullFrame);
             if (string.IsNullOrWhiteSpace(fen) ||
                 fen == "8/8/8/8/8/8/8/8 w KQkq - 0 1")
             {
@@ -1680,6 +1853,16 @@ partial class Program
         using var maskedFrame = fullFrame.Clone();
         MaskAnalysisBoardRegion(maskedFrame, frameScreenBounds);
 
+        if (!preferTrackedBoard && _trackedHwnd == IntPtr.Zero)
+        {
+            var foreground = WindowTracker.GetForegroundWindow();
+            if (IsExternalForegroundCandidate(foreground))
+            {
+                var tiles = VisibleGridBoards(maskedFrame, frameScreenBounds, foreground);
+                if (tiles.Length > 1) return BoardGrid.Nearest(tiles, Control.MousePosition);
+            }
+        }
+
         var preferredScreenPoint = preferTrackedBoard
             ? GetTrackedBoardPreferredPoint()
             : Control.MousePosition;
@@ -1725,7 +1908,7 @@ partial class Program
 
         MaskAnalysisBoardRegion(localFrame, actualSearchRegion);
 
-        System.Drawing.Point mouse = Control.MousePosition;
+        System.Drawing.Point mouse = GridActive ? GetTrackedBoardPreferredPoint() : Control.MousePosition;
         var preferredPoint = new System.Drawing.Point(
             mouse.X - actualSearchRegion.X,
             mouse.Y - actualSearchRegion.Y);

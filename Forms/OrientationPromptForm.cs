@@ -12,9 +12,9 @@ namespace ChessKit
         private readonly Button _dismissButton;
         private readonly Button _closeButton;
 
-        private readonly Color _surfaceColor = Color.FromArgb(22, 24, 31);
-        private readonly Color _surfaceEdgeColor = Color.FromArgb(56, 64, 86);
-        private readonly Color _accentColor = Color.FromArgb(72, 150, 255);
+        private readonly Color _surfaceColor = Color.FromArgb(19, 21, 25);
+        private readonly Color _surfaceEdgeColor = Color.FromArgb(63, 72, 84);
+        private readonly Color _accentColor = StudioVisual.Board;
         private readonly int _cornerRadius = 18;
 
         public event Action<bool>? DirectionChosen;
@@ -44,7 +44,7 @@ namespace ChessKit
             _eyebrowLabel = new Label
             {
                 AutoSize = false,
-                ForeColor = Color.FromArgb(140, 170, 255),
+                ForeColor = _accentColor,
                 BackColor = _surfaceColor,
                 Font = new Font("Segoe UI Semibold", 8f, FontStyle.Bold),
                 Text = "ORIENTATION CHECK",
@@ -71,6 +71,9 @@ namespace ChessKit
 
             _upButton = CreateActionButton("Move Up", _accentColor, () => ChooseDirection(true));
             _downButton = CreateActionButton("Move Down", Color.FromArgb(68, 78, 108), () => ChooseDirection(false));
+            ((AnalysisBoardForm.StudioButton)_upButton).IconPaths=IconRenderer.Paths.ChevronUp;
+            ((AnalysisBoardForm.StudioButton)_downButton).IconPaths=IconRenderer.Paths.ChevronDown;
+            ((AnalysisBoardForm.StudioButton)_upButton).WithCaption=((AnalysisBoardForm.StudioButton)_downButton).WithCaption=true;
             _dismissButton = CreateGhostButton("Not now", () => Dismissed?.Invoke());
             _closeButton = CreateCloseButton();
 
@@ -128,7 +131,7 @@ namespace ChessKit
             Cursor = Cursors.Default;
             string colorName = referenceColor == 'b' ? "black" : "white";
             _titleLabel.Text = $"Which way do {colorName} pawns move?";
-            _bodyLabel.Text = $"We cannot tell the board orientation confidently from this position alone. Pick the direction once and we will remember it for this session.";
+            _bodyLabel.Text = $"The position could face either way. Your choice is saved for this session.";
 
             Size preferred = GetPreferredPromptSize();
             ClientSize = preferred;
@@ -160,7 +163,7 @@ namespace ChessKit
 
             BeginInvoke(new Action(() =>
             {
-                if (IsDisposed)
+                if (IsDisposed || !Visible)
                     return;
 
                 TopMost = true;
@@ -195,7 +198,7 @@ namespace ChessKit
             using SolidBrush backgroundBrush = new SolidBrush(_surfaceColor);
             using Pen edgePen = new Pen(_surfaceEdgeColor, Dpi.Scale(this, 1.2f));
             using SolidBrush accentBrush = new SolidBrush(_accentColor);
-            using Pen glowPen = new Pen(Color.FromArgb(42, 112, 194), Dpi.Scale(this, 1f));
+            using Pen glowPen = new Pen(Color.FromArgb(44, _accentColor), Dpi.Scale(this, 1f));
 
             e.Graphics.FillPath(backgroundBrush, path);
             e.Graphics.DrawPath(edgePen, path);
@@ -309,12 +312,12 @@ namespace ChessKit
 
         private Button CreateActionButton(string text, Color backColor, Action onClick)
         {
-            Button button = new Button
+            Button button = new AnalysisBoardForm.StudioButton
             {
                 Text = text,
                 FlatStyle = FlatStyle.Flat,
                 BackColor = backColor,
-                ForeColor = Color.White,
+                ForeColor = backColor == _accentColor ? _surfaceColor : Color.White,
                 Font = new Font("Segoe UI Semibold", 10f, FontStyle.Bold),
                 TabStop = true,
                 Cursor = Cursors.Hand,
@@ -329,11 +332,11 @@ namespace ChessKit
 
         private Button CreateGhostButton(string text, Action onClick)
         {
-            Button button = new Button
+            Button button = new AnalysisBoardForm.StudioButton
             {
                 Text = text,
                 FlatStyle = FlatStyle.Flat,
-                BackColor = Color.FromArgb(34, 38, 49),
+                BackColor = Color.FromArgb(42, 48, 58),
                 ForeColor = Color.FromArgb(210, 214, 226),
                 Font = new Font("Segoe UI", 9f, FontStyle.Regular),
                 TabStop = true,
@@ -354,11 +357,11 @@ namespace ChessKit
 
         private Button CreateCloseButton()
         {
-            Button button = new Button
+            Button button = new AnalysisBoardForm.StudioButton
             {
-                Text = "x",
+                IconPaths = IconRenderer.Paths.Close, AccessibleName = "Close",
                 FlatStyle = FlatStyle.Flat,
-                BackColor = Color.FromArgb(34, 38, 49),
+                BackColor = Color.FromArgb(42, 48, 58),
                 ForeColor = Color.FromArgb(220, 226, 240),
                 Font = new Font("Segoe UI Semibold", 9f, FontStyle.Bold),
                 Size = Dpi.Scale(this, new Size(28, 28)),

@@ -20,6 +20,9 @@ partial class Program
         _autoMoveController.SetMode(_settingsToolbar?.GetAutoMoveMode() ?? AutoMoveMode.FullAuto);
         _autoMoveController.MoveFailed += reason => _settingsToolbar?.ShowTransientStatus("Auto move: " + reason, 4500);
         _autoMoveController.SuggestionRejected += RefreshRejectedAutoMoveSuggestion;
+        _autoMoveController.SetTiming(_settingsToolbar?.GetAutoMoveTiming() ?? new());
+        _autoMoveController.AutoPromote = _settingsToolbar?.AutoPromote ?? true;
+        _autoMoveController.PromotionRequested += reason => _settingsToolbar?.ShowTransientStatus(reason, 5500);
         _autoMoveController.EnabledChanged += (enabled, reason) =>
         {
             _hotkeyController?.SetAutoMoveKeyEnabled(enabled && _autoMoveController.Mode == AutoMoveMode.SemiAuto);
@@ -121,6 +124,11 @@ partial class Program
             CrashDiagnostics.WriteLifecycleEvent("AUTO_MOVE_STOPPED", message);
         else if (message.StartsWith("[AUTO] input ", StringComparison.Ordinal))
             CrashDiagnostics.WriteLifecycleEvent("AUTO_MOVE_INPUT", message);
+        else if (message.StartsWith("[AUTO] promotion ", StringComparison.Ordinal))
+        {
+            ArrowTimeline.Log("AUTO_PROMOTION", extra: message);
+            CrashDiagnostics.WriteLifecycleEvent("AUTO_MOVE_PROMOTION", message);
+        }
         else if (message.StartsWith("[AUTO] selected ", StringComparison.Ordinal) ||
                  message.StartsWith("[AUTO] sent ", StringComparison.Ordinal))
             CrashDiagnostics.WriteLifecycleEvent("AUTO_MOVE_STAGE", message);
@@ -275,7 +283,7 @@ partial class Program
             if (string.IsNullOrWhiteSpace(fen) || !box.HasValue ||
                 !WindowTracker.TryGetWindowRect(window, out var windowRect)) return null;
 
-            var best = _currentMoveArrows?.OrderBy(a => a.Strength).FirstOrDefault();
+            var best = _currentMoveArrows?.MinBy(a => a.Strength);
             char turn = GetSideToMove(fen) ?? '?';
             DateTime now = DateTime.UtcNow;
             var r = box.Value;
@@ -304,7 +312,7 @@ partial class Program
             return new AutoMoveObservation(window,
                 new Rectangle(windowRect.Left, windowRect.Top, windowRect.Width, windowRect.Height),
                 new Rectangle(r.X, r.Y, r.Width, r.Height), fen, move, GetEffectiveBoardFlipped(_currentFEN), canAct,
-                positionSettled, captureGeneration, _lastArrowSourceFEN);
+                positionSettled, captureGeneration, _lastArrowSourceFEN, best?.DecisionComplexity ?? 50);
         }
     }
 
@@ -315,7 +323,7 @@ partial class Program
             !_autoMoveCaptureBlocked &&
             observation.CaptureGeneration == ScreenCapture.CaptureFailureGeneration &&
             // Selecting a piece can itself change highlights. The initial click
-            // needs a fresh match; completing that same 80ms sequence still uses
+            // needs a fresh match; completing that same sequence still uses
             // the window/FEN/cursor/capture-generation guards below.
             (_autoMoveController?.IsCompletingInput == true ||
              _autoMoveBoardValidation.IsCurrent(observation.Window, observation.BoardBounds, observation.Fen,

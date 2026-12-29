@@ -44,7 +44,10 @@ namespace ChessKit
 
         // Cache with analysis depth tracking
         private readonly ConcurrentDictionary<string, AnalysisCache> _cache = new();
-        private volatile bool _analyzing = false;
+        internal object PredictionIdentity { get; } = new();
+        private TaskCompletionSource? _activeSearch;
+        private bool _analyzing => Volatile.Read(ref _activeSearch) != null;
+        internal Task SearchDrained => Volatile.Read(ref _activeSearch)?.Task ?? Task.CompletedTask;
 
         // Iterative deepening settings
         public int InitialDepth { get; set; } = 6;
@@ -192,6 +195,8 @@ namespace ChessKit
                 }
                 finally
                 {
+                    Interlocked.Exchange(ref _bestMoveReply, null)?.TrySetResult(false);
+                    Volatile.Read(ref _readyReply)?.TrySetResult(false);
                     try { _engineProcess.Dispose(); } catch { }
                     _engineProcess = null;
                 }
@@ -487,7 +492,7 @@ namespace ChessKit
 
                 // Send UCI and wait for response
                 await QuickSendAsync("uci");
-                if (!await WaitForResponse("uciok", uciHandshakeTimeoutMs))
+                if (!await WaitForUciStartup(uciHandshakeTimeoutMs))
                 {
                     string failureSummary = GetRecentFailureSummary()
                         ?? $"UCI handshake failed for {Path.GetFileName(_enginePath)}.";
@@ -643,8 +648,7 @@ namespace ChessKit
                 }
 
                 // NOW send isready after ALL options are set
-                await QuickSendAsync("isready");
-                if (!await WaitForResponse("readyok", 3000))
+                if (!await CheckReadyAsync(3000))
                 {
                     RememberFailureSummary($"Ready check failed for {Path.GetFileName(_enginePath)}.");
                     DebugRuntime.WriteLine($"[UCIEngine] Ready check failed for {Path.GetFileName(_enginePath)}");
@@ -739,26 +743,74 @@ namespace ChessKit
             return $"{board} {side} {castling} {enPassant}";
         }
 
-        private async Task<bool> WaitForResponse(string expectedResponse, int timeoutMs)
+        private readonly SemaphoreSlim _handshakeLock = new(1, 1);
+        private TaskCompletionSource<bool>? _readyReply;
+        private TaskCompletionSource<bool>? _bestMoveReply;
+
+        // Arm before writing: an idle engine can reply before WriteLine returns.
+        private async Task<bool> CheckReadyAsync(int timeoutMs)
+        {
+            await _handshakeLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (!IsProcessHealthy())
+                    return false;
+                var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                Volatile.Write(ref _readyReply, ready);
+                await QuickSendAsync("isready").ConfigureAwait(false);
+                return await ready.Task.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                return false;
+            }
+            finally
+            {
+                Volatile.Write(ref _readyReply, null);
+                _handshakeLock.Release();
+            }
+        }
+
+        // A readyok alone is not a search boundary: an engine can answer
+        // isready while still emitting the previous search's PV and bestmove.
+        private async Task DrainBestMoveAsync(TaskCompletionSource<bool>? pending)
+        {
+            if (pending != null)
+            {
+                try
+                {
+                    await pending.Task.WaitAsync(TimeSpan.FromMilliseconds(1500)).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    // Never attach uncorrelated late output to the next position.
+                    if (ReferenceEquals(pending, Volatile.Read(ref _bestMoveReply)))
+                        DisposeLocalEngineProcess();
+                }
+            }
+        }
+
+        private async Task StopLocalSearchAsync()
+        {
+            var pending = Volatile.Read(ref _bestMoveReply);
+            await QuickSendAsync("stop").ConfigureAwait(false);
+            await DrainBestMoveAsync(pending).ConfigureAwait(false);
+            await CheckReadyAsync(1500).ConfigureAwait(false);
+        }
+
+        private async Task<bool> WaitForUciStartup(int timeoutMs)
         {
             var startTime = DateTime.UtcNow;
             while ((DateTime.UtcNow - startTime).TotalMilliseconds < timeoutMs)
             {
                 if (!IsProcessHealthy())
-                {
-                    await Task.Delay(150);
                     return false;
-                }
-
-                if (GetOutputBufferText().Contains(expectedResponse))
-                {
+                if (GetOutputBufferText().Contains("uciok"))
                     return true;
-                }
                 await Task.Delay(10);
             }
             return false;
         }
-
         public async Task<bool> EnsureReadyAsync(int timeoutMs = 1500)
         {
             if (_remoteEngineActive)
@@ -768,8 +820,7 @@ namespace ChessKit
                 return false;
 
             ClearOutputBuffer();
-            await QuickSendAsync("isready");
-            return await WaitForResponse("readyok", timeoutMs);
+            return await CheckReadyAsync(timeoutMs);
         }
 
         public async Task<BestMoveResult> StartInfiniteAnalysis(string fen, int targetDepth = 30)
@@ -940,11 +991,20 @@ namespace ChessKit
                 EndStreamingAnalysis();
 
                 ClearOutputBuffer();
-                await QuickSendAsync("stop");
-                await QuickSendAsync("isready");
-                await WaitForResponse("readyok", 1500);
+                await StopLocalSearchAsync();
                 ClearOutputBuffer();
             }
+        }
+
+        // Only used by the private Coach engine between a completed root
+        // search and its first probe. Do not mix different MultiPV iterations.
+        internal string[] CoachIteration(int depth, int size)
+        {
+            string tag = $"info depth {depth} ";
+            var lines = GetOutputBufferText().Split('\n').Where(l => l.StartsWith(tag, StringComparison.Ordinal)
+                && l.Contains(" pv ") && !l.Contains("bound ")).TakeLast(size).ToArray();
+            if (lines.Length != size || lines.Where((l,i) => !l.Contains($" multipv {i+1} ")).Any()) return [];
+            return lines;
         }
 
         private BestMoveResult ParseInfiniteOutput(string output, string fen, int minDepth)
@@ -1344,13 +1404,13 @@ namespace ChessKit
                 return new BestMoveResult { Success = false, Error = "Engine disposed" };
             }
 
-            if (_analyzing)
+            var search = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (Interlocked.CompareExchange(ref _activeSearch, search, null) != null)
             {
                 LogDiag("ENGINE", $"GetBestMoveAsync rejected: busy (depth={depth})");
                 return new BestMoveResult { Success = false, Error = "Busy" };
             }
 
-            _analyzing = true;
             TaskCompletionSource<string>? analysisTcs = null;
             try
             {
@@ -1391,6 +1451,7 @@ namespace ChessKit
                     }
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
                 ClearOutputBuffer();
                 analysisTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _currentAnalysis = analysisTcs;
@@ -1549,8 +1610,9 @@ namespace ChessKit
                         LogDiag("ENGINE", $"timeout {timeout}ms (depth={depth}, thinkTimeMs={thinkTimeMs}, processAlive={_engineProcess?.HasExited == false})");
                         DebugRuntime.WriteLine($"[UCIEngine] Timeout after {timeout}ms");
 
+                        var pending = Volatile.Read(ref _bestMoveReply);
                         await QuickSendAsync("stop");
-                        await Task.Delay(200);
+                        await DrainBestMoveAsync(pending).ConfigureAwait(false);
 
                         var output = GetOutputBufferText();
 
@@ -1597,9 +1659,15 @@ namespace ChessKit
             finally
             {
                 if (analysisTcs != null)
+                {
+                    // Token cancellation may finish the request before the UCI
+                    // process acknowledges stop, even without an explicit abort.
+                    await DrainBestMoveAsync(Volatile.Read(ref _bestMoveReply)).ConfigureAwait(false);
                     Interlocked.CompareExchange(ref _currentAnalysis, null, analysisTcs);
+                }
                 EndStreamingAnalysis();
-                _analyzing = false;
+                Interlocked.CompareExchange(ref _activeSearch, null, search);
+                search.TrySetResult();
             }
         }
 
@@ -1654,6 +1722,7 @@ namespace ChessKit
                 double score = 0;
                 string scoreType = "cp";
                 int? mateIn = null;
+                bool scored = false;
 
                 if (line.Contains(" score mate "))
                 {
@@ -1661,6 +1730,7 @@ namespace ChessKit
                     if (mateMatch.Success)
                     {
                         mateIn = int.Parse(mateMatch.Groups[1].Value);
+                        scored = true;
                         scoreType = "mate";
                         score = mateIn.Value > 0 ? 999 : -999;
                     }
@@ -1670,6 +1740,7 @@ namespace ChessKit
                     var cpMatch = System.Text.RegularExpressions.Regex.Match(line, @"score cp\s+(-?\d+)");
                     if (cpMatch.Success)
                     {
+                        scored = true;
                         score = int.Parse(cpMatch.Groups[1].Value) / 100.0;
                     }
                 }
@@ -1703,6 +1774,7 @@ namespace ChessKit
                             Rank = pvNum,
                             Depth = depth,
                             Score = score,
+                            ScoreUnavailable = !scored,
                             ScoreType = scoreType,
                             MateIn = mateIn,
                             Moves = pvMoves
@@ -1722,6 +1794,7 @@ namespace ChessKit
                     Rank = 1,
                     Depth = requestedDepth,
                     Moves = new List<string> { result.BestMove },
+                    ScoreUnavailable = true,
                     Score = 0,
                     ScoreType = "cp"
                 });
@@ -1933,9 +2006,7 @@ namespace ChessKit
                 EndStreamingAnalysis();
                 LogDiag("ENGINE", $"abort: sending stop (hadPending={hadPending}, analyzing={_analyzing}, processAlive={_engineProcess?.HasExited == false})");
                 ClearOutputBuffer();
-                await QuickSendAsync("stop");
-                await QuickSendAsync("isready");
-                await WaitForResponse("readyok", 1500);
+                await StopLocalSearchAsync();
                 ClearOutputBuffer();
             }
             catch (Exception ex)
@@ -1943,10 +2014,8 @@ namespace ChessKit
                 LogDiag("ENGINE", $"abort threw: {ex.GetType().Name}: {ex.Message}");
                 DebugRuntime.WriteLine($"[UCIEngine] AbortCurrentAnalysisAsync error: {ex.Message}");
             }
-            finally
-            {
-                _analyzing = false;
-            }
+            // Only the owning search can release its slot. A late abort must
+            // never clear the busy flag of a newer search.
         }
 
         private void RequestAnalysisCancellationStop(TaskCompletionSource<string> analysisTcs, CancellationToken cancellationToken, int depth)
@@ -1963,12 +2032,17 @@ namespace ChessKit
                 return;
             }
 
-            _ = Task.Run(async () =>
+            _ = Task.Run(() =>
             {
                 try
                 {
                     LogDiag("ENGINE", $"cancel: queued stop fallback (depth={depth})");
-                    await QuickSendAsync("stop");
+                    lock (_processLock)
+                    {
+                        if (!ReferenceEquals(_currentAnalysis, analysisTcs))
+                            return;
+                        TrySendCommandNow("stop");
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -2028,6 +2102,8 @@ namespace ChessKit
             {
                 if (_engineProcess?.StandardInput != null && !_engineProcess.HasExited)
                 {
+                    if (command.StartsWith("go ", StringComparison.Ordinal))
+                        Volatile.Write(ref _bestMoveReply, new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously));
                     _engineProcess.StandardInput.WriteLine(command);
                     _engineProcess.StandardInput.Flush();
                 }
@@ -2118,9 +2194,14 @@ namespace ChessKit
 
         private void OnOutputDataReceived(object? sender, DataReceivedEventArgs e)
         {
-            if (e.Data != null)
+            if (e.Data != null && ReferenceEquals(sender, _engineProcess))
             {
                 AppendOutputLine(e.Data);
+                if (e.Data.AsSpan().Trim().SequenceEqual("readyok"))
+                {
+                    Volatile.Read(ref _readyReply)?.TrySetResult(true);
+                    return;
+                }
                 if (e.Data.StartsWith(EngineLicenseFailurePrefix, StringComparison.OrdinalIgnoreCase))
                 {
                     string reason = e.Data.Substring(EngineLicenseFailurePrefix.Length).Trim();
@@ -2133,11 +2214,14 @@ namespace ChessKit
 
                 if (e.Data.StartsWith("bestmove"))
                 {
+                    var pending = Volatile.Read(ref _bestMoveReply);
                     var tcs = _currentAnalysis;
                     if (tcs != null && !tcs.Task.IsCompleted)
                     {
                         tcs.TrySetResult(GetOutputBufferText());
                     }
+                    Interlocked.CompareExchange(ref _bestMoveReply, null, pending);
+                    pending?.TrySetResult(true);
                 }
             }
         }
@@ -2202,6 +2286,10 @@ namespace ChessKit
 
         private void OnEngineProcessExited(object? sender, EventArgs e)
         {
+            if (!ReferenceEquals(sender, _engineProcess))
+                return;
+            Volatile.Read(ref _readyReply)?.TrySetResult(false);
+            Interlocked.Exchange(ref _bestMoveReply, null)?.TrySetResult(false);
             // Fires the moment the engine process exits, whether we asked
             // for it (quit/Kill) or it died on its own (segfault, OOM,
             // OS termination). The interesting case is the second one:
@@ -2419,6 +2507,8 @@ namespace ChessKit
         {
             if (_disposed) return;
             _disposed = true;
+            Volatile.Read(ref _readyReply)?.TrySetResult(false);
+            Interlocked.Exchange(ref _bestMoveReply, null)?.TrySetResult(false);
 
             try { _remoteAnalysisCts?.Cancel(); } catch { }
             try { _remoteEngine?.Dispose(); } catch { }
@@ -2572,6 +2662,7 @@ namespace ChessKit
         public int Rank { get; set; }
         public int Depth { get; set; }
         public double Score { get; set; }
+        internal bool ScoreUnavailable { get; set; }
         public string ScoreType { get; set; } = "cp";
         public int? MateIn { get; set; }
         public List<string> Moves { get; set; } = new List<string>();

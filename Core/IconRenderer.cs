@@ -46,6 +46,20 @@ namespace ChessKit
                 "m18 15-6-6-6 6"
             };
             public static readonly string[] ChevronDown = { "m6 9 6 6 6-6" };
+            public static readonly string[] ChevronRight = { "m9 18 6-6-6-6" };
+            private const string Circle = "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0";
+            public static readonly string[] Clock = { Circle, "M12 6v6h4.5" };
+            public static readonly string[] Info = { Circle, "M12 16v-4", "M12 8h.01" };
+            public static readonly string[] Globe = {
+                Circle, "M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20", "M2 12h20"
+            };
+            public static readonly string[] Monitor = {
+                "M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "M8 21h8", "M12 17v4"
+            };
+            public static readonly string[] ShieldCheck = {
+                "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z",
+                "m9 12 2 2 4-4"
+            };
 
             // keyboard (Lucide)
             public static readonly string[] Keyboard = {
@@ -90,6 +104,30 @@ namespace ChessKit
             // mouse-pointer-2 (automatic move input)
             public static readonly string[] MousePointer = {
                 "M4.037 4.688a0.495 0.495 0 0 1 0.651 -0.651l16 6.5a0.5 0.5 0 0 1 -0.063 0.947l-6.124 1.58a2 2 0 0 0 -1.438 1.435l-1.579 6.126a0.5 0.5 0 0 1 -0.947 0.063z"
+            };
+
+            // Lucide 0.468.0, same ISC notice as AnalysisBoardForm.Studio.
+            public static readonly string[] Adjust = {
+                "M21 4H14 M10 4H3 M21 12h-9 M8 12H3 M21 20h-5 M12 20H3",
+                "M14 2v4 M8 10v4 M16 18v4"
+            };
+            public static readonly string[] Layers = {
+                "M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z",
+                "M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12",
+                "M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"
+            };
+            public static readonly string[] Activity = {
+                "M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"
+            };
+            public static readonly string[] PointerClick = {
+                "M14 4.1 12 6", "m5.1 8-2.9-.8", "m6 12-1.9 2", "M7.2 2.2 8 5.1",
+                "M9.037 9.69a.498.498 0 0 1 .653-.653l11 4.5a.5.5 0 0 1-.074.949l-4.349 1.041a1 1 0 0 0-.74.739l-1.04 4.35a.5.5 0 0 1-.95.074z"
+            };
+            public static readonly string[] Power = { "M12 2v10", "M18.4 6.6a9 9 0 1 1-12.77.04" };
+            public static readonly string[] Processor = {
+                "M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z",
+                "M10 9h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z",
+                "M15 2v2 M15 20v2 M2 15h2 M2 9h2 M20 15h2 M20 9h2 M9 2v2 M9 20v2"
             };
 
             // cpu (engine selector)
@@ -157,31 +195,18 @@ namespace ChessKit
         /// <summary>
         /// Render an icon (set of SVG path strings) into the given rectangle
         /// with the given stroke color. Stroke width auto-scales with size.
-        ///
-        /// <paramref name="dpiFactor"/> is the monitor DPI factor (DeviceDpi/96,
-        /// e.g. 1.0 at 100%, 1.5 at 150%, 2.0 at 200%) of the control doing the
-        /// drawing. Callers pass <c>Dpi.Factor(control)</c>; the default 1f keeps
-        /// any caller that doesn't — and all 100% rendering — byte-identical. It
-        /// scales the stroke-width clamp band so that on a high-DPI monitor, where
-        /// the caller hands us a larger DPI-scaled rect, the stroke is no longer
-        /// clipped to a fixed device-pixel ceiling and Lucide icons keep a
-        /// consistent VISUAL weight across scalings instead of going wispy.
+        /// <paramref name="dpiFactor"/> sets the device-pixel stroke limits.
         /// </summary>
         public static void Draw(Graphics g, string[] paths, Rectangle rect, Color color, float dpiFactor = 1f)
         {
             if (paths == null || paths.Length == 0) return;
 
-            // A DPI factor is always >= 1; guard a degenerate value so the band can
-            // never collapse to a 0-width (invisible) stroke. At factor 1.0 this is
-            // a no-op and the band below stays the exact original [1.2, 2.5].
             float f = dpiFactor < 1f ? 1f : dpiFactor;
             float scale = Math.Min(rect.Width, rect.Height) / LucideViewBox;
-            // Stroke width: Lucide draws at stroke-width 2 in 24-unit space. Scale
-            // that and clamp to a sensible visual range. The clamp band itself
-            // scales with the monitor DPI factor, so the [1.2, 2.5] device-pixel
-            // limits become [1.2*f, 2.5*f] at high DPI and the (already DPI-scaled)
-            // raw stroke is not prematurely clamped thinner than the icon.
-            float strokeWidth = Math.Max(1.2f * f, Math.Min(2.5f * f, 2f * scale * 0.85f));
+            // The pen is transformed by ScaleTransform below. Convert the desired
+            // device stroke back to viewBox units or small icons get scaled twice.
+            if (scale <= 0) return;
+            float strokeWidth = Math.Clamp(1.9f * scale, 1.25f * f, 2.5f * f) / scale;
 
             var prevSmoothing = g.SmoothingMode;
             g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -194,7 +219,7 @@ namespace ChessKit
             };
 
             // Translate so the 24×24 viewBox lands centered in rect.
-            var prev = g.Transform.Clone();
+            using var prev = g.Transform;
             try
             {
                 g.TranslateTransform(rect.X + (rect.Width - LucideViewBox * scale) / 2f,
@@ -224,7 +249,7 @@ namespace ChessKit
 
         // ------------------------------------------------------------------
         // SVG path parser. Supports: M m L l H h V v C c S s Q q T t Z z.
-        // That covers everything Lucide uses. No arcs, no fills.
+        // Also supports elliptical arcs (A/a); only strokes, no fills.
         // ------------------------------------------------------------------
         private static GraphicsPath ParsePath(string d)
         {
@@ -410,17 +435,20 @@ namespace ChessKit
             int start = i;
             // Number: optional sign, digits, optional dot+digits, optional e+exp
             if (i < d.Length && (d[i] == '-' || d[i] == '+')) i++;
-            while (i < d.Length && (char.IsDigit(d[i]) || d[i] == '.')) i++;
+            // In compact SVG data ".58.91" means two coordinates, .58 and .91.
+            while (i < d.Length && char.IsDigit(d[i])) i++;
+            if (i < d.Length && d[i] == '.')
+            {
+                i++;
+                while (i < d.Length && char.IsDigit(d[i])) i++;
+            }
             if (i < d.Length && (d[i] == 'e' || d[i] == 'E'))
             {
                 i++;
                 if (i < d.Length && (d[i] == '-' || d[i] == '+')) i++;
                 while (i < d.Length && char.IsDigit(d[i])) i++;
             }
-            // Handle SVG quirk: -.5 after a number is a new number with no separator.
-            // Already handled because '-' starts a new ReadNum cycle naturally.
-            string token = d.Substring(start, i - start);
-            return float.Parse(token, CultureInfo.InvariantCulture);
+            return float.Parse(d.AsSpan(start, i - start), CultureInfo.InvariantCulture);
         }
 
         // SVG arc flags are single 0/1 digits with no separator required.

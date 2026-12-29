@@ -37,13 +37,11 @@ namespace ChessKit
         private bool _enabled = false;
         private readonly WinFormsTimer _updateTimer;
 
-        private static readonly Font HeaderFont = new("Segoe UI", 9f, FontStyle.Bold);
-        private static readonly Font BodyFont = new("Consolas", 9f);
-        private static readonly Brush HeaderBrush = new SolidBrush(Color.FromArgb(220, 220, 220));
-        private static readonly Brush LabelBrush = new SolidBrush(Color.FromArgb(160, 160, 160));
-        private static readonly Brush ValueBrush = new SolidBrush(Color.FromArgb(220, 240, 200));
-        private static readonly Brush BgBrush = new SolidBrush(Color.FromArgb(235, 28, 28, 30));
-        private static readonly Pen BorderPen = new(Color.FromArgb(80, 80, 80), 1);
+        private HudAppearance _style = new();
+        private int _line, _pad;
+        private Rectangle _area;
+        private float Unit => DeviceDpi / 96f;
+        private int S(int n) => (int)Math.Round(n * Unit);
 
         public DebugHudForm()
         {
@@ -55,95 +53,75 @@ namespace ChessKit
             StartPosition = FormStartPosition.Manual;
             BackColor = Color.FromArgb(28, 28, 30);
             DoubleBuffered = true;
-
-            // Compute the DPI-aware layout (size, column positions, line height)
-            // from actually-rendered text metrics plus DPI-scaled pixel literals.
-            // Recomputed on OnDpiChanged so dragging the HUD between mixed-DPI
-            // monitors re-lays-out instead of clipping.
-            RecomputeLayout();
-
-            _updateTimer = new WinFormsTimer { Interval = 200 };  // 5 Hz
-            _updateTimer.Tick += (s, e) =>
-            {
-                if (_enabled && !Visible)
-                {
-                    Show();
-                    TopMost = true;
-                }
-                else if (!_enabled && Visible)
-                {
-                    Hide();
-                }
-                if (Visible)
-                {
-                    Invalidate();
-                }
-            };
-            _updateTimer.Start();
+            DoubleBuffered = true;
+            BackColor = Color.FromArgb(16, 20, 25);
+            components = new System.ComponentModel.Container();
+            _updateTimer = new WinFormsTimer(components) { Interval = 200 };
+            _updateTimer.Tick += (_, _) => Invalidate();
         }
 
-        // Layout values computed from actual rendered text metrics plus
-        // DPI-scaled pixel literals. Recomputed on OnDpiChanged so the HUD
-        // re-lays-out when moved between mixed-DPI monitors. Avoids hardcoded
-        // pixel positions that don't scale with DPI.
-        private int _rowLabelX = 14;
-        private int _rowValueX = 110;
-        private int _rowLineHeight = 18;
-        private int _rowPaddingY = 14;
-
-        // Recompute size + column layout from current DeviceDpi. Text-metric
-        // values (via a DeviceDpi-matched measure Graphics) already reflect the
-        // monitor's DPI; the pixel literals (padding, column gap, line spacing)
-        // are routed through Dpi.Scale so they grow with it too. At 96 DPI every
-        // Dpi.Scale call is an identity no-op, so 100% rendering is unchanged.
-        private void RecomputeLayout()
+        internal void Place(HudAppearance style, Point anchor)
         {
-            using var g = Dpi.CreateMeasureGraphics(this, out var bmp);
-            try
+            if (IsDisposed) return;
+            if (InvokeRequired)
             {
-                var headerSize = g.MeasureString("Chess Kit Debug HUD", HeaderFont);
-                // Widest label we'll ever draw (Capture / Tracking / Analysis / Last move)
-                var labelSize = g.MeasureString("Last move", BodyFont);
-                // Widest value we'll likely render. Engine names can be long
-                // (e.g. "stockfish-windows-x86-64-avx2"); budget for ~30 chars at
-                // the body font size so they fit without ellipsizing.
-                var valueSize = g.MeasureString(new string('M', 30), BodyFont);
-
-                int padding = Dpi.Scale(this, 14);
-                int columnGap = Dpi.Scale(this, 16);
-                int formWidth = (int)Math.Ceiling(
-                    Math.Max(headerSize.Width,
-                             labelSize.Width + columnGap + valueSize.Width)
-                    + padding * 2);
-
-                int lineHeight = (int)Math.Ceiling(Math.Max(headerSize.Height, valueSize.Height)) + Dpi.Scale(this, 4);
-                // 1 header + 12 data lines + 1 event line + 3 FEN lines (+ gaps/padding).
-                // The event line ("Move at …") was previously unbudgeted, which clipped
-                // the wrapped FEN's last line off the bottom edge.
-                int formHeight = padding + lineHeight + Dpi.Scale(this, 4) + lineHeight * 12 + Dpi.Scale(this, 4) + lineHeight + lineHeight * 3 + padding;
-
-                Size = new Size(formWidth, formHeight);
-                _rowLabelX = padding;
-                _rowValueX = padding + (int)Math.Ceiling(labelSize.Width) + columnGap;
-                _rowLineHeight = lineHeight;
-                _rowPaddingY = padding;
+                BeginInvoke(() => Place(style, anchor));
+                return;
             }
-            finally
-            {
-                bmp.Dispose();
-            }
+            var screen = style.Monitor == 0 ? Screen.FromPoint(anchor) : Screen.PrimaryScreen;
+            Rectangle area = screen?.WorkingArea ?? Screen.FromControl(this).WorkingArea;
+            if (_style == style && _area == area) return;
+            _style = style;
+            _area = area;
+            Opacity = style.Alpha / 100d;
+            Reflow();
+        }
+
+        internal static Rectangle CornerBounds(Rectangle area, Size size, int corner, int x, int y)
+        {
+            int w = Math.Min(size.Width, area.Width), h = Math.Min(size.Height, area.Height);
+            x = Math.Clamp(x, 0, area.Width - w);
+            y = Math.Clamp(y, 0, area.Height - h);
+            return new Rectangle((corner & 1) == 0 ? area.Left + x : area.Right - w - x,
+                corner < 2 ? area.Top + y : area.Bottom - h - y, w, h);
+        }
+
+        private void Reflow()
+        {
+            if (_area.IsEmpty) return;
+            _pad = S(14);
+            int units = 0;
+            for (int i = 0; i < HudAppearance.Labels.Length; i++)
+                if (_style.Shows(i)) units += i == 13 ? 3 : i == 12 ? 2 : 1;
+            _line = Math.Max(S(_style.Spacing), S(18) * _style.Scale / 100);
+            _line = Math.Min(_line, Math.Max(1, (_area.Height - 2 * _pad) / (units + 2)));
+            var size = new Size(S(_style.Width), 2 * _pad + _line * (units + 1) + S(9));
+            Bounds = CornerBounds(_area, size, _style.Corner, S(_style.X), S(_style.Y));
+            Invalidate();
         }
 
         protected override void OnDpiChanged(DpiChangedEventArgs e)
         {
             base.OnDpiChanged(e);
-            RecomputeLayout();
-            Invalidate();
+            Reflow();
         }
 
         public void SetEnabled(bool on)
         {
+            if (IsDisposed) return;
+            if (InvokeRequired) { BeginInvoke(() => SetEnabled(on)); return; }
             _enabled = on;
+            if (on)
+            {
+                if (_area.IsEmpty) Place(_style, Cursor.Position);
+                Show();
+                _updateTimer.Start();
+            }
+            else
+            {
+                _updateTimer.Stop();
+                Hide();
+            }
         }
 
         public bool IsEnabled => _enabled;
@@ -177,14 +155,6 @@ namespace ChessKit
             }
         }
 
-        // Position the HUD next to the toolbar so it's visible but not in the
-        // way. Caller (Program.cs / SettingsToolbar) decides where to put it.
-        public void UpdatePosition(System.Drawing.Point topLeft)
-        {
-            if (Location != topLeft)
-                Location = topLeft;
-        }
-
         protected override bool ShowWithoutActivation => true;
 
         protected override CreateParams CreateParams
@@ -195,148 +165,72 @@ namespace ChessKit
                 // WS_EX_NOACTIVATE: don't steal focus when shown.
                 // WS_EX_TOOLWINDOW: don't show in alt-tab.
                 // WS_EX_TOPMOST: stay on top.
-                cp.ExStyle |= 0x08000000 | 0x00000080 | 0x00000008;
+                cp.ExStyle |= 0x08000000 | 0x00000080 | 0x00000008 | 0x00000020; // click through
                 return cp;
             }
         }
-
         protected override void OnPaint(PaintEventArgs e)
         {
-            base.OnPaint(e);
             var g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-
-            var rect = ClientRectangle;
-            g.FillRectangle(BgBrush, rect);
-            g.DrawRectangle(BorderPen, 0, 0, rect.Width - 1, rect.Height - 1);
-
-            int x = _rowLabelX;
-            int y = _rowPaddingY;
-            int valueX = _rowValueX;
-            int lineHeight = _rowLineHeight;
-
-            // How wide can the value column be without spilling out the right
-            // edge? Used to clip / truncate strings to fit.
-            int valueColWidth = rect.Width - valueX - _rowLabelX;
-
-            // Header
-            g.DrawString("Chess Kit Debug HUD", HeaderFont, HeaderBrush, x, y);
-            y += lineHeight + Dpi.Scale(this, 4);
-
-            // Snapshot under lock to avoid torn reads
-            double fps, fenPerSec, lastMoveLatencyMs;
-            string captureMode, engineName, executionMode, analysisSide, lastEvent, lastEngineFen, streamTransport;
-            bool tracking, boardTracked, analysisOn, waitingForOpponent, mirrorActive;
-            int arrowCount;
+            var accent = _style.Theme switch
+            {
+                1 => Color.FromArgb(121,205,255), 2 => Color.FromArgb(255,200,112), _ => Color.FromArgb(113,226,190)
+            };
+            var ink = Color.FromArgb(240,245,249);
+            var muted = Color.FromArgb(173,187,203);
+            var rule = Color.FromArgb(49,58,68);
+            string[] values;
             lock (_stateLock)
             {
-                fps = _fps;
-                fenPerSec = _fenPerSec;
-                captureMode = _captureMode;
-                engineName = _engineName;
-                executionMode = _executionMode;
-                tracking = _tracking;
-                boardTracked = _boardTracked;
-                analysisOn = _analysisOn;
-                analysisSide = _analysisSide;
-                arrowCount = _arrowCount;
-                waitingForOpponent = _waitingForOpponent;
-                lastMoveLatencyMs = _lastMoveLatencyMs;
-                lastEvent = _lastEvent;
-                lastEngineFen = _lastEngineFen;
-                streamTransport = _streamTransport;
-                mirrorActive = _mirrorActive;
+                values = [
+                    $"{_fps:0.0}", $"{_fenPerSec:0.0}", _lastMoveLatencyMs < 0 ? "--" : $"{_lastMoveLatencyMs:0} ms",
+                    _captureMode, _engineName, _executionMode, _streamTransport.ToLowerInvariant() switch
+                    {
+                        "ws" => "WebSocket", "http" => "HTTP fallback", "tcp" => "TCP", "none" or "" => "--", _ => _streamTransport
+                    },
+                    _tracking ? "Active" : "Off", _boardTracked ? "Detected" : "Waiting", _analysisOn ? _analysisSide : "Off",
+                    _waitingForOpponent ? "Waiting" : _arrowCount.ToString(), _mirrorActive ? "On" : "Off", _lastEvent, _lastEngineFen
+                ];
             }
-
-            DrawRow(g, x, y, valueX, valueColWidth, "FPS", $"{fps:F1}");
-            y += lineHeight;
-            DrawRow(g, x, y, valueX, valueColWidth, "FEN/s", $"{fenPerSec:F1}");
-            y += lineHeight;
-            DrawRow(g, x, y, valueX, valueColWidth, "Capture", captureMode);
-            y += lineHeight;
-            DrawRow(g, x, y, valueX, valueColWidth, "Engine", engineName);
-            y += lineHeight;
-            DrawRow(g, x, y, valueX, valueColWidth, "Exec", executionMode);
-            y += lineHeight;
-            DrawRow(g, x, y, valueX, valueColWidth, "Stream", TransportLabel(streamTransport));
-            y += lineHeight;
-            DrawRow(g, x, y, valueX, valueColWidth, "Tracking", tracking ? "ON" : "OFF");
-            y += lineHeight;
-            DrawRow(g, x, y, valueX, valueColWidth, "Board", boardTracked ? "YES" : "NO");
-            y += lineHeight;
-            DrawRow(g, x, y, valueX, valueColWidth, "Mirror", mirrorActive ? "ON" : "OFF");
-            y += lineHeight;
-            DrawRow(g, x, y, valueX, valueColWidth, "Analysis", analysisOn ? analysisSide : "OFF");
-            y += lineHeight;
-            DrawRow(g, x, y, valueX, valueColWidth, "Arrows", $"{arrowCount}{(waitingForOpponent ? " (waiting)" : "")}");
-            y += lineHeight;
-
-            string latencyText = lastMoveLatencyMs >= 0
-                ? $"{lastMoveLatencyMs:F0} ms"
-                : "—";
-            DrawRow(g, x, y, valueX, valueColWidth, "Last move", latencyText);
-            y += lineHeight + Dpi.Scale(this, 4);
-
-            if (!string.IsNullOrWhiteSpace(lastEvent))
+            float size = Math.Min(13f * Unit * _style.Scale / 100f, _line * .71f);
+            using var font = new Font("Segoe UI", size, GraphicsUnit.Pixel);
+            using var bold = new Font("Segoe UI Semibold", size, GraphicsUnit.Pixel);
+            using var mono = new Font("Consolas", Math.Min(size * .91f, Math.Max(10f, (Width-2*_pad) / 17f)), GraphicsUnit.Pixel);
+            using var border = new Pen(rule);
+            void Label(string s, Font f, Rectangle rect, Color color, bool right = false, bool wrap = false) =>
+                TextRenderer.DrawText(g, s, f, rect, color, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix |
+                    TextFormatFlags.EndEllipsis | (right ? TextFormatFlags.Right : TextFormatFlags.Left) |
+                    (wrap ? TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl :
+                        TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter));
+            int w = Width - _pad * 2;
+            int y = _pad;
+            g.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+            IconRenderer.Draw(g, IconRenderer.Paths.Activity, new Rectangle(_pad,y + (_line-S(18))/2,S(18),S(18)),accent,Unit);
+            Label("Performance", bold, new Rectangle(_pad+S(25),y,w-S(25),_line),accent);
+            y += _line + S(4);
+            g.DrawLine(border,_pad,y,Width-_pad,y);
+            y += S(5);
+            string[] labels = ["FPS", "FEN/s", "Latency", "Capture", "Engine", "Execution", "Stream", "Tracking",
+                "Board", "Analysis", "Markers", "Mirror"];
+            for (int i = 0; i < values.Length; i++)
             {
-                using var eventFont = new Font(BodyFont.FontFamily, 8.5f, FontStyle.Italic);
-                // Clip the event line to the form width so it never spills.
-                var eventRect = new RectangleF(x, y, rect.Width - x * 2, lineHeight);
-                using var noWrap = new StringFormat
+                if (!_style.Shows(i)) continue;
+                if (i < labels.Length)
                 {
-                    Trimming = StringTrimming.EllipsisCharacter,
-                    FormatFlags = StringFormatFlags.NoWrap
-                };
-                g.DrawString(lastEvent, eventFont, LabelBrush, eventRect, noWrap);
-                y += lineHeight;
-            }
-
-            // Show the FEN being sent to the engine. Wraps to a second line if
-            // needed. This is the ground truth for diagnosing arrow-direction
-            // bugs: if the rendered board doesn't match this string, the
-            // detector and engine disagree.
-            if (!string.IsNullOrWhiteSpace(lastEngineFen))
-            {
-                using var fenFont = new Font(BodyFont.FontFamily, 8f);
-                var fenRect = new RectangleF(x, y, rect.Width - x * 2, lineHeight * 3);
-                using var wrap = new StringFormat
+                    int split = Math.Min((int)(w * .48), (int)(size * 6.1));
+                    Label(labels[i], font, new Rectangle(_pad,y,split,_line),muted);
+                    var valueFont = TextRenderer.MeasureText(values[i], bold).Width <= w - split ? bold : mono;
+                    Label(values[i], valueFont, new Rectangle(_pad+split,y,w-split,_line),i < 3 ? accent : ink,true);
+                    y += _line;
+                }
+                else
                 {
-                    Trimming = StringTrimming.EllipsisCharacter,
-                    FormatFlags = 0  // wrapping enabled
-                };
-                g.DrawString($"FEN: {lastEngineFen}", fenFont, LabelBrush, fenRect, wrap);
+                    int h = _line * (i == 13 ? 3 : 2);
+                    var value = values[i].Length > 0 ? values[i] : "--";
+                    Label((i == 13 ? "FEN  " : "Event  ") + value, mono, new Rectangle(_pad,y+S(3),w,h-S(3)),muted,wrap:true);
+                    y += h;
+                }
             }
-        }
-
-        // Friendly label for the vision stream transport reported by the detector.
-        private static string TransportLabel(string transport) => transport switch
-        {
-            "ws" => "WebSocket",
-            "http" => "HTTP (fallback)",
-            _ => "—"
-        };
-
-        private static void DrawRow(Graphics g, int x, int y, int valueX, int valueColWidth, string label, string value)
-        {
-            g.DrawString(label, BodyFont, LabelBrush, x, y);
-            // Clip / ellipsize the value if it's too wide for the column.
-            var valueRect = new RectangleF(valueX, y, valueColWidth, BodyFont.Height + 4);
-            using var noWrap = new StringFormat
-            {
-                Trimming = StringTrimming.EllipsisCharacter,
-                FormatFlags = StringFormatFlags.NoWrap
-            };
-            g.DrawString(value, BodyFont, ValueBrush, valueRect, noWrap);
-        }
-
-        // Note: don't override Dispose(bool) — the auto-generated Designer
-        // partial already does that. Stop the timer when the form is closed
-        // instead; the Designer's Dispose handles the rest.
-        protected override void OnFormClosed(FormClosedEventArgs e)
-        {
-            try { _updateTimer?.Stop(); } catch { }
-            base.OnFormClosed(e);
         }
     }
 }

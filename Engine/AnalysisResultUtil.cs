@@ -80,11 +80,8 @@ namespace ChessKit
             var parts = fen.Split(' ');
             if (parts.Length < 2 || string.IsNullOrWhiteSpace(parts[0]) || string.IsNullOrWhiteSpace(parts[1]))
                 return "";
-            // Board layout + side to move. Castling/en-passant/counters are
-            // intentionally excluded: the vision detector cannot reproduce them
-            // reliably, and board+side determines the analysis for all but rare
-            // en-passant/just-lost-castling cases (which the refining wire pass,
-            // still run when the prefetch depth is below target, corrects).
+            // Coarse lookup only. The caller must also compare rule state and
+            // engine identity before serving the entry.
             return parts[0] + "|" + parts[1];
         }
     }

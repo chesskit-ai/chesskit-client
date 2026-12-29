@@ -166,14 +166,19 @@ partial class Program
                 }
                 break;
 
+            case "HudAppearance":
+                _debugHudPresenter.Configure((HudAppearance)value);
+                break;
             case "DebugHud":
                 bool hudOn = (bool)value;
+                if (_settingsToolbar != null) _debugHudPresenter.Configure(_settingsToolbar.HudStyle);
                 _debugHudPresenter.SetEnabled(hudOn);
                 Log($"[Settings] Debug HUD {(hudOn ? "ENABLED" : "DISABLED")}");
                 break;
 
             case "MenuExpanded":
                 _menuExpanded = (bool)value;
+                _hasLastToolbarPosition = false;
                 if (_menuExpanded)
                 {
                     AppUsageTelemetryClient.QueueFeatureOpen("settings_menu");
@@ -386,13 +391,13 @@ partial class Program
                     break;
                 }
 
-                // Remember the explicit choice for this visual position. The
-                // automatically detected orientation remains the source of
-                // truth when the game advances to a different position.
+                // The current FEN is already canonical for the previous orientation.
                 string manualBoardPosition = GetBoardPosition(_currentFEN);
                 if (!string.IsNullOrWhiteSpace(manualBoardPosition))
                 {
                     RememberManualOrientationOverride(manualBoardPosition, _boardIsFlipped);
+                    RememberExternalOrientation(_boardIsFlipped == _externalBoardDetectedFlipped
+                        ? _currentFEN : Rotate180(_currentFEN), _boardIsFlipped);
                 }
 
                 bool manualDisplayOrientationChanged =
@@ -482,22 +487,7 @@ partial class Program
 
                 if (!_liveEngineSettingsInFlight && _showingMoves && _currentMoveArrows != null && _overlay != null)
                 {
-                    var limitedArrows = _currentMoveArrows.Take(_maxArrowCount).ToList();
-                    if (_lastTrackedBox.HasValue && limitedArrows.Any() && CanDisplayArrowsForCurrentState())
-                    {
-                        var r = _lastTrackedBox.Value;
-                        _overlay.BeginInvoke(new Action(() =>
-                        {
-                            if (CanDisplayArrowsForCurrentState())
-                            {
-                int generation = Interlocked.Increment(ref _arrowDisplayGeneration);
-                                _overlay.ShowMoveArrows(new Rectangle(r.X, r.Y, r.Width, r.Height), limitedArrows, generation, 60000);
-                                if (!_currentFenIsAnalysisBoard && !IsActiveAnalysisBoardFen(_currentFEN))
-                                    RememberExternalOverlayArrowsShown(string.IsNullOrWhiteSpace(_lastArrowSourceFEN) ? _currentFEN : _lastArrowSourceFEN, limitedArrows.Count);
-                                Log($"[Settings] Updated displayed arrows to show {limitedArrows.Count} arrows");
-                            }
-                        }));
-                    }
+                    RefreshDisplayedArrows();
                 }
                 break;
 
@@ -638,12 +628,26 @@ partial class Program
                     if (_evalBarEnabled && _lastTrackedBox.HasValue)
                     {
                         var r = _lastTrackedBox.Value;
+                        // A style change must not replace a mate score with its numeric fallback.
                         _evalBar?.UpdatePosition(new Rectangle(r.X, r.Y, r.Width, r.Height));
-                        _evalBar?.UpdateEvaluation(_lastEvaluation);
                     }
 
                     Log($"[Settings] Eval display mode changed: {_evalDisplayMode}");
                 }
+                break;
+
+            case "PixelStyle" when value is PixelAppearance pixelStyle:
+                _overlay?.SetPixelAppearance(pixelStyle);
+                break;
+
+            case "EvalStyle" when value is EvaluationAppearance evalStyle:
+                _evalBar?.SetAppearance(evalStyle);
+                _analysisBoardForm?.SetEvaluationAppearance(evalStyle);
+                break;
+
+            case "ArrowStyle" when value is ArrowAppearance arrowStyle:
+                _overlay?.SetArrowAppearance(arrowStyle);
+                _analysisBoardForm?.SetArrowAppearance(arrowStyle);
                 break;
 
             case "MoveDisplayMode":
@@ -695,6 +699,14 @@ partial class Program
 
             case "AutoMoveMode":
                 if (value is AutoMoveMode autoMode) _autoMoveController?.SetMode(autoMode);
+                break;
+
+            case "AutoPromote":
+                if (_autoMoveController != null && value is bool autoPromote)
+                    _autoMoveController.AutoPromote = autoPromote;
+                break;
+            case "AutoMoveTiming":
+                if (value is AutoMoveTiming timing) _autoMoveController?.SetTiming(timing);
                 break;
 
             case "ShowEngineLines":
@@ -947,12 +959,11 @@ partial class Program
 
                                 if (_overlay != null)
                                 {
-                                    Interlocked.Increment(ref _arrowDisplayGeneration);
-                                    int generation = _arrowDisplayGeneration;
+                                    int generation = Interlocked.Increment(ref _arrowDisplayGeneration);
+                                    _showingMoves = false;
                                     _overlay.BeginInvoke(new Action(() =>
                                     {
                                         _overlay.HideArrows(generation, preserveFreeLimitWatermark: false);
-                                        _showingMoves = false;
                                     }));
                                 }
                             }
@@ -1047,12 +1058,11 @@ partial class Program
 
                                 if (_overlay != null)
                                 {
-                                    Interlocked.Increment(ref _arrowDisplayGeneration);
-                                    int generation = _arrowDisplayGeneration;
+                                    int generation = Interlocked.Increment(ref _arrowDisplayGeneration);
+                                    _showingMoves = false;
                                     _overlay.BeginInvoke(new Action(() =>
                                     {
                                         _overlay.HideArrows(generation, preserveFreeLimitWatermark: false);
-                                        _showingMoves = false;
                                     }));
                                 }
                             }

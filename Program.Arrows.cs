@@ -64,15 +64,9 @@ partial class Program
             return;
         }
 
-        // Only ever re-assert arrows that belong to the CURRENT confirmed board;
-        // never during a transition. This unlocked cross-thread read is safe
-        // because the analysis worker writes _currentMoveArrows BEFORE
-        // _lastArrowSourceFEN (Program.Analysis.cs), and only after passing its
-        // own _currentFEN==capturedFEN guard; _currentFEN is written only on this
-        // (main-loop) thread, so IsSameArrowSourcePosition can never observe a
-        // sourceFEN newer than its arrows. Keep those two writes in that order.
-        if (_currentMoveArrows == null ||
-            _currentMoveArrows.Count == 0 ||
+        // Re-assert only on the confirmed board. RefreshDisplayedArrows
+        // rechecks the publication and position on the UI thread.
+        if (_currentMoveArrows is not { Count: > 0 } ||
             !IsSameArrowSourcePosition(_currentFEN))
         {
             return;
@@ -102,6 +96,8 @@ partial class Program
     // re-anchors with all of its existing sanity checks and damping.
     private static void CheckExternalBoardGeometryDrift(DateTime now)
     {
+        // Grid crops use the measured tile boundaries, not a smoothed model box.
+        if (GridActive) return;
         // Standalone guards (this runs from the main loop, NOT inside the
         // mouse-gated arrow reconciler): geometry repair must not be starved
         // by the user clicking around - that only delays the fix they are
@@ -254,7 +250,7 @@ partial class Program
     // short-circuit). Returns true if a re-assert was dispatched.
     private static bool ReconcileCoachOverlay(DateTime now)
     {
-        if (_overlay == null || !_lastTrackedBox.HasValue)
+        if (_overlay == null || _lastTrackedBox is not Rect r)
             return false;
 
         CoachOverlayData? data;
@@ -270,7 +266,6 @@ partial class Program
         }
 
         _lastArrowReconcileUtc = now;
-        var r = _lastTrackedBox.Value;
         int renderToken = Volatile.Read(ref _arrowRenderToken);
         int generation = Interlocked.Increment(ref _arrowDisplayGeneration);
         _overlay.BeginInvoke(new Action(() =>
@@ -284,6 +279,16 @@ partial class Program
             }
         }));
         return true;
+    }
+
+    private static bool IsCurrentExternalDraw(string fen, int token, int generation)
+    {
+        string pending = Volatile.Read(ref _pendingConfirmedFenTarget);
+        return token == Volatile.Read(ref _arrowRenderToken) &&
+               generation == Volatile.Read(ref _arrowDisplayGeneration) &&
+               (string.IsNullOrEmpty(pending) || pending == fen) &&
+               !_awaitingRawBoardConfirmation && !_currentFenIsAnalysisBoard &&
+               fen == _currentFEN && IsSameArrowSourcePosition(fen);
     }
 
     private static void RefreshDisplayedArrows()
@@ -329,16 +334,21 @@ partial class Program
 
         if (_coachModeEnabled && !_currentFenIsAnalysisBoard && !IsActiveAnalysisBoardFen(_currentFEN))
         {
-            if (_overlay != null && _showingMoves && _lastTrackedBox.HasValue && HasDisplayedCoachOverlayForCurrentPosition())
+            if (_overlay != null && _showingMoves && _lastTrackedBox is Rect coachRect && HasDisplayedCoachOverlayForCurrentPosition())
             {
-                var coachRect = _lastTrackedBox.Value;
                 _overlay.BeginInvoke(new Action(() =>
                     _overlay.SetBoardScreenPosition(new Rectangle(coachRect.X, coachRect.Y, coachRect.Width, coachRect.Height))));
             }
             return;
         }
 
-        if (_currentMoveArrows == null || !_currentMoveArrows.Any() || !_lastTrackedBox.HasValue)
+        // Capture the publication identity BEFORE copying the arrows. Never
+        // attach a newer board's generation to an older list.
+        int generation = Volatile.Read(ref _arrowDisplayGeneration);
+        int renderToken = Volatile.Read(ref _arrowRenderToken);
+        string sourceFen = _currentFEN;
+        var source = _currentMoveArrows;
+        if (source == null || source.Count == 0 || !_lastTrackedBox.HasValue)
         {
             ClearActiveArrows();
             return;
@@ -346,7 +356,7 @@ partial class Program
 
         bool displayFlipped = GetEffectiveBoardFlipped(_currentFEN);
         int stableDepth = GetStableDisplayedArrowDepth(_currentFEN);
-        var arrowsToShow = _currentMoveArrows
+        var arrowsToShow = source
             .Take(_maxArrowCount)
             .Select(a => new MoveArrow
             {
@@ -405,9 +415,15 @@ partial class Program
         if (_overlay == null)
             return;
 
-        var r = _lastTrackedBox.Value;
-        int generation = _arrowDisplayGeneration;
-        int renderToken = Volatile.Read(ref _arrowRenderToken);
+        if (!IsCurrentExternalDraw(sourceFen, renderToken, generation))
+            return;
+        if (!_showingMoves)
+        {
+            // Legitimate restore after a temporary hide needs a fresh generation.
+            if (Interlocked.CompareExchange(ref _arrowDisplayGeneration, generation + 1, generation) != generation)
+                return;
+            generation++;
+        }
         _overlay.BeginInvoke(new Action(() =>
         {
             if (renderToken != Volatile.Read(ref _arrowRenderToken))
@@ -415,10 +431,11 @@ partial class Program
 
             lock (_analysisLock)
             {
-                if (CanDisplayArrowsForCurrentState())
+                if (IsCurrentExternalDraw(sourceFen, renderToken, generation) && CanDisplayArrowsForCurrentState())
                 {
+                    if (_lastTrackedBox is not { } latest) return;
                     _showingMoves = true;
-                    _overlay.ShowMoveArrows(new Rectangle(r.X, r.Y, r.Width, r.Height), arrowsToShow, generation, 60000);
+                    _overlay.ShowMoveArrows(new Rectangle(latest.X, latest.Y, latest.Width, latest.Height), arrowsToShow, generation, 60000);
                     if (!_currentFenIsAnalysisBoard && !IsActiveAnalysisBoardFen(_currentFEN))
                         RememberExternalOverlayArrowsShown(string.IsNullOrWhiteSpace(_lastArrowSourceFEN) ? _currentFEN : _lastArrowSourceFEN, arrowsToShow.Count);
                 }
@@ -436,14 +453,23 @@ partial class Program
 
     private static void UpdateConfirmedBoardSnapshot(Mat boardView)
     {
-        _lastConfirmedBoardSnapshot?.Dispose();
-        _lastConfirmedBoardSnapshot = boardView.Clone();
+        lock (_boardDiffSnapshotLock)
+        {
+            var previous = _lastConfirmedBoardDiffSnapshot;
+            _lastConfirmedBoardDiffSnapshot = _detector?.CreateBoardDiffSnapshot(boardView);
+            previous?.Dispose();
+        }
+    }
 
-        _lastConfirmedBoardDiffSnapshot?.Dispose();
-        _lastConfirmedBoardDiffSnapshot = _detector?.CreateBoardDiffSnapshot(boardView);
-
-        _lastConfirmedBoardPixelFingerprint?.Dispose();
-        _lastConfirmedBoardPixelFingerprint = _detector?.CreateBoardPixelFingerprint(boardView);
+    private static BoardVisionDetector.BoardDiffInfo? CompareConfirmedBoardSnapshot(Mat boardView)
+    {
+        // A window-loss callback can reset the baseline during a native OpenCV read.
+        lock (_boardDiffSnapshotLock)
+        {
+            return _lastConfirmedBoardDiffSnapshot is { } baseline
+                ? _detector?.EstimateBoardDiffFromSnapshot(baseline, boardView, _manualDrop?.ScreenTo)
+                : null;
+        }
     }
 
     private static bool TryGetLastMoveHighlightHint(Mat boardView, out LastMoveHighlightHint hint)
@@ -504,28 +530,74 @@ partial class Program
         return true;
     }
 
+    private sealed record TurnHintSample(string Fen, string Move, bool Flipped, DateTime Seen);
+    private static TurnHintSample? _pendingTurnHint;
+    private static DateTime _nextTurnHintProbeUtc;
+    private static string _verifiedTurnFen = "";
+
+    private static void ResetTurnHintProbes(string verifiedFen = "")
+    {
+        _verifiedTurnFen = verifiedFen;
+        _pendingTurnHint = null;
+        _nextTurnHintProbeUtc = DateTime.MinValue;
+    }
+
     private static bool TryApplyStaticLastMoveHighlightTurnHint(string confirmedFen, Mat? boardView)
     {
+        DateTime now = DateTime.UtcNow;
         if (!_analysisBothEnabled ||
             boardView == null ||
             boardView.Empty() ||
             _currentFenIsAnalysisBoard ||
             IsActiveAnalysisBoardFen(confirmedFen) ||
             IsInitialBoardPosition(confirmedFen) ||
-            _externalTrackedPositionCount > 1 ||
-            DateTime.UtcNow < _recentMouseInteractionUntilUtc)
+            now < _recentMouseInteractionUntilUtc)
         {
             return false;
         }
 
+        // A legal transition already proves the turn. Revisit only uncertain
+        // placements, and never let a selection or previous highlight reverse it.
+        bool recovery = _externalTrackedPositionCount > 1;
+        if (recovery)
+        {
+            if (confirmedFen == _verifiedTurnFen || confirmedFen != _currentFEN ||
+                now < _nextTurnHintProbeUtc || _awaitingRawBoardConfirmation ||
+                _boardLeftDown || _selectedSource != null || _orientationPromptVisible ||
+                IsExternalBoardGeometryUnstable() || IsTrackedWindowResizeSettling())
+                return false;
+            _nextTurnHintProbeUtc = now.AddMilliseconds(100);
+        }
         if (!TryGetLastMoveHighlightHint(boardView, out var hint) ||
-            hint.Confidence < 0.55 ||
+            hint.Confidence < (recovery ? _lastMoveHighlightConflictConfidence : 0.55) ||
             !TryInferLastMoverFromStaticHighlight(confirmedFen, hint.Squares, out char lastMover, out string moveText))
         {
+            if (recovery)
+            {
+                _pendingTurnHint = null;
+                _nextTurnHintProbeUtc = now.AddMilliseconds(400);
+            }
             return false;
         }
 
         char inferredSideToMove = lastMover == 'w' ? 'b' : 'w';
+        if (recovery)
+        {
+            var sample = _pendingTurnHint;
+            if (sample == null || sample.Fen != confirmedFen || sample.Move != moveText ||
+                sample.Flipped != _externalBoardDetectedFlipped || now > sample.Seen.AddMilliseconds(600))
+            {
+                _pendingTurnHint = new(confirmedFen, moveText, _externalBoardDetectedFlipped, now);
+                return false;
+            }
+            // The player who just moved cannot have left their king in check.
+            if (!ChessBoard.TryLoadFromFen(FenWithSideToMove(confirmedFen, inferredSideToMove),
+                    out var board, AutoEndgameRules.All) ||
+                (lastMover == 'w' ? board.WhiteKingChecked : board.BlackKingChecked) ||
+                confirmedFen != _currentFEN || _awaitingRawBoardConfirmation)
+                return false;
+            ResetTurnHintProbes(confirmedFen);
+        }
         bool changedSide = _inferredSideToMove != inferredSideToMove;
         if (changedSide)
         {
@@ -542,11 +614,18 @@ partial class Program
 
         if (changedSide && string.Equals(_currentFEN, confirmedFen, StringComparison.Ordinal))
         {
+            ArrowTimeline.Log("TURN_CORRECTED", fen: confirmedFen, reason: moveText,
+                extra: $"side={inferredSideToMove} repeated={recovery} flipped={_externalBoardDetectedFlipped}");
             CancelPendingAnalysis("static last-move highlight changed side");
             // The displayed arrows are advice for the wrong side - holding
             // them through the swap would keep misleading advice visible.
             ClearDisplayedArrowsForPositionChange(allowHoldForPendingSwap: false);
             ResetAnalysisSchedulingState();
+            if (recovery)
+            {
+                _lastAnalyzedTurnBoard = "";
+                RememberConfirmedState(confirmedFen);
+            }
         }
 
         return changedSide;
@@ -998,6 +1077,41 @@ partial class Program
 
             var move = matchingMovesByUci.Values.First();
             string moveText = ToUciMove(move);
+            // The release is only a veto, never evidence for advancing the
+            // board. Selection tints and partially drawn moves need vision.
+            if (_manualDrop is { } drop)
+            {
+                var from = drop.From;
+                bool landed = from.Window == _trackedHwnd && from.Board == _lastTrackedBox &&
+                    from.Fen == legalFen && from.Flipped == GetEffectiveBoardFlipped(legalFen) &&
+                    BoardSquareIndexFromUci(moveText[0], moveText[1]) == from.Square &&
+                    BoardSquareIndexFromUci(moveText[2], moveText[3]) == drop.To &&
+                    boardDiff.ChangedSquareDetails.Any(s => s.LostPieceDetail &&
+                        s.RankFromTop * 8 + s.File == drop.ScreenFrom) &&
+                    boardDiff.ChangedSquareDetails.Any(s => s.NewPieceDetail &&
+                        s.RankFromTop * 8 + s.File == drop.ScreenTo);
+                if (!landed)
+                {
+                    ArrowTimeline.Log("FAST_FEN_DEFER", reason: "unconfirmed manual drop", count: boardDiff.ChangedSquares);
+                    return false;
+                }
+            }
+            // A second source can be a quick reply, not just an old highlight.
+            // Rebasing on the entire image after applying only the first move
+            // would make the reply invisible to every subsequent pixel diff.
+            if (boardDiff.ChangedSquares > 2)
+            {
+                var affected = MoveAffectedSquares(move);
+                foreach (var square in boardDiff.ChangedSquareDetails)
+                {
+                    if (!square.LostPieceDetail) continue;
+                    string vacated = ScreenDiffSquareToAlgebraic(square.File, square.RankFromTop, _externalBoardDetectedFlipped);
+                    if (affected.Contains(vacated)) continue;
+                    ArrowTimeline.Log("FAST_FEN_DEFER", reason: "unexplained vacated square",
+                        count: boardDiff.ChangedSquares, extra: $"move={moveText} square={vacated}");
+                    return false;
+                }
+            }
             board.Move(move);
             string predictedFen = board.ToFen();
 
@@ -1290,13 +1404,15 @@ partial class Program
 
     private static void ResetConfirmedBoardSnapshot()
     {
+        _boardPress = _selectedSource = null;
+        ResetTurnHintProbes();
+        ReleaseConfirmedBoardHold();
         _autoMoveBoardValidation.Reset();
-        _lastConfirmedBoardSnapshot?.Dispose();
-        _lastConfirmedBoardSnapshot = null;
-        _lastConfirmedBoardDiffSnapshot?.Dispose();
-        _lastConfirmedBoardDiffSnapshot = null;
-        _lastConfirmedBoardPixelFingerprint?.Dispose();
-        _lastConfirmedBoardPixelFingerprint = null;
+        lock (_boardDiffSnapshotLock)
+        {
+            _lastConfirmedBoardDiffSnapshot?.Dispose();
+            _lastConfirmedBoardDiffSnapshot = null;
+        }
     }
 
     private static void UpdateAnalysisBoardSnapshot(AnalysisBoardSnapshot snapshot)
@@ -1580,6 +1696,12 @@ partial class Program
 
     private static bool ShouldIgnoreDetectedAnalysisBoard(Rect boardRect)
     {
+        // Vision-only acquisition can position the toolbar without a tracked HWND.
+        // Test the center even if the detected board extends beyond its parent.
+        if (IsChessKitOwnedWindow(WindowTracker.ResolveTopLevelWindow(
+            new Rect(boardRect.X + boardRect.Width / 2, boardRect.Y + boardRect.Height / 2, 1, 1))))
+            return true;
+
         lock (_analysisBoardStateLock)
         {
             if (!_analysisBoardVisible && _analysisBoardScreenRect.IsEmpty)
@@ -1689,6 +1811,8 @@ partial class Program
             return false;
 
         isBlackPerspective = _externalArrowPerspectiveBlack;
+        if (isBlackPerspective != (_inferredSideToMove == 'b'))
+            return false;
         reason = $"same board visible for {visibleAgeMs:F0}ms";
         return true;
     }

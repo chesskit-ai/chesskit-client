@@ -179,6 +179,11 @@ namespace ChessKit
 
     internal sealed class AppSettings
     {
+        public int CpuLimitPercent { get; set; } = 50;
+        public int GpuCapturePercent { get; set; } = 50;
+        public int MatchCpuShare { get; set; } = 100;
+        public int MatchThreads { get; set; } = 1;
+        public int MatchHash { get; set; } = 32;
         public bool ShowTaskbarIcon { get; set; } = true;
         // The minimized taskbar access window (TaskbarWindow), NOT the tray icon
         // (that is ShowTaskbarIcon above, which predates this naming). Licensed
@@ -187,6 +192,21 @@ namespace ChessKit
         public bool SystemTrayHideConfirmed { get; set; } = false;
         public bool SettingsToolbarHidden { get; set; } = false;
         public bool ToolbarNetworkStatsEnabled { get; set; } = false;
+        public int StripPreset { get; set; } = 1;
+        public int StripOpacity { get; set; } = 98;
+        public int StripScale { get; set; } = 100;
+        public int StripStyle { get; set; }
+        public int StripTools { get; set; } = 255;
+        public int HudCorner { get; set; } = 1;
+        public int HudOpacity { get; set; } = 88;
+        public int HudWidth { get; set; } = 276;
+        public int HudScale { get; set; } = 100;
+        public int HudMarginX { get; set; } = 18;
+        public int HudMarginY { get; set; } = 18;
+        public int HudRows { get; set; } = 0x7ff;
+        public int HudSpacing { get; set; } = 24;
+        public int HudTheme { get; set; }
+        public int HudMonitor { get; set; }
         // Exclude the arrow/eval/engine-lines overlays from screen capture
         // (WDA_EXCLUDEFROMCAPTURE). Default ON: prevents our arrows from feeding
         // back into our own DXGI vision capture and keeps the overlay hidden
@@ -205,6 +225,39 @@ namespace ChessKit
         public bool ToolbarInfiniteAnalysis { get; set; } = false;
         public int ToolbarThreads { get; set; } = 8;
         public int ToolbarArrowCount { get; set; } = 3;
+        public bool SoundsEnabled { get; set; }
+        public int SoundLevel { get; set; } = 65;
+        public int MatchSound { get; set; } = 1;
+        public int OverlaySound { get; set; }
+        public int StudySound { get; set; } = 2;
+        public int QueueSound { get; set; } = 1;
+        public int FlagSound { get; set; } = 2;
+        public int FlagSeconds { get; set; } = 20;
+        public int PremoveCount { get; set; } = 1;
+        public int PremoveMode { get; set; } = 1;
+        public int PremovePromotion { get; set; }
+        public int PremoveCost { get; set; }
+        public bool PremoveMarks { get; set; } = true;
+        public bool PremoveRightClick { get; set; } = true;
+        public bool PremoveCapturesOnly { get; set; }
+        public ArrowShape ArrowShape { get; set; } = ArrowAppearance.Default.Shape;
+        public int ArrowRgb { get; set; } = ArrowAppearance.Default.Rgb;
+        public int ArrowSize { get; set; } = ArrowAppearance.Default.Size;
+        public int ArrowHead { get; set; } = ArrowAppearance.Default.Head;
+        public int ArrowOpacity { get; set; } = ArrowAppearance.Default.Opacity;
+        public string ArrowRankColors { get; set; } = "";
+        public bool ShowArrowDepth { get; set; } = true;
+        public MoveDisplayMode PreferredMarkers { get; set; } = MoveDisplayMode.Arrows;
+        public PixelShape PixelShape { get; set; } = PixelAppearance.Default.Shape;
+        public PixelCorner PixelCorner { get; set; } = PixelAppearance.Default.Corner;
+        public int PixelSize { get; set; } = PixelAppearance.Default.Size;
+        public int PixelInset { get; set; } = PixelAppearance.Default.Inset;
+        public int PixelOpacity { get; set; } = PixelAppearance.Default.Opacity;
+        public string PixelRankColors { get; set; } = "";
+        public int EvalSize { get; set; } = EvaluationAppearance.Default.Size;
+        public int EvalOpacity { get; set; } = EvaluationAppearance.Default.Opacity;
+        public bool EvalShowScore { get; set; }
+        public EvalTheme EvalColors { get; set; } = EvaluationAppearance.Default.Theme;
         public bool ToolbarBulletProfileEnabled { get; set; } = false;
         public bool ToolbarCoachModeEnabled { get; set; } = false;
         public int ToolbarCoachLevel { get; set; } = 5;
@@ -215,6 +268,13 @@ namespace ChessKit
         public int ToolbarMaxEloRating { get; set; } = 2000;
         public EvalDisplayMode EvalDisplayMode { get; set; } = EvalDisplayMode.Bar;
         private AutoMoveMode _autoMoveMode;
+        public bool AutoPromote { get; set; } = true;
+        public bool AutoMoveSmooth { get; set; }
+        public int AutoMoveTravelMs { get; set; } = 175;
+        public bool AutoMoveAdaptive { get; set; }
+        public int AutoMoveEasyMs { get; set; } = 150;
+        public int AutoMoveComplexMs { get; set; } = 1200;
+        public int AutoMoveVariationMs { get; set; }
         public AutoMoveMode AutoMoveMode
         {
             get => _autoMoveMode;
@@ -229,6 +289,7 @@ namespace ChessKit
         public string AnalysisBoardEngineFileName { get; set; } = "";
         public string AnalysisBoardEnginePath { get; set; } = "";
         public int AnalysisBoardDepth { get; set; } = 12;
+        public int AnalysisBoardCoachLevel { get; set; } = 1;
         public bool AnalysisBoardInfinite { get; set; } = false;
         public int AnalysisBoardLineCount { get; set; } = 3;
         public int AnalysisBoardThreads { get; set; } = 1;

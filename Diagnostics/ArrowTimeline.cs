@@ -11,7 +11,7 @@ namespace ChessKit
     /// and visible-gap windows can be reconstructed offline (see
     /// tools/analyze_arrow_timeline.py).
     ///
-    /// Enabled by default in DEBUG builds; in release builds opt in with
+    /// Enabled by default in DEBUG or EnableArrowTimeline builds; otherwise opt in with
     /// CHESSKIT_ARROW_TIMELINE=1. CHESSKIT_ARROW_TIMELINE=0 disables it
     /// everywhere. Writes debug/arrow-timeline.jsonl next to session.log.
     ///
@@ -50,7 +50,7 @@ namespace ChessKit
                 _initialized = true;
 
                 string? env = Environment.GetEnvironmentVariable("CHESSKIT_ARROW_TIMELINE");
-#if DEBUG
+#if DEBUG || CHESSKIT_ARROW_TIMELINE
                 _enabled = !string.Equals(env?.Trim(), "0", StringComparison.Ordinal);
 #else
                 string normalized = env?.Trim().ToLowerInvariant() ?? "";

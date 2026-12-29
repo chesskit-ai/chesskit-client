@@ -14,11 +14,12 @@
     <Product>Chess Kit</Product>
     <Company>Chess Kit</Company>
     <Description>Chess Kit</Description>
-    <Version>1.1.6</Version>
-    <AssemblyVersion>1.1.6.0</AssemblyVersion>
-    <FileVersion>1.1.6.0</FileVersion>
-    <InformationalVersion>1.1.6</InformationalVersion>
+    <Version>1.2.0</Version>
+    <AssemblyVersion>1.2.0.0</AssemblyVersion>
+    <FileVersion>1.2.0.0</FileVersion>
+    <InformationalVersion>1.2.0</InformationalVersion>
     <EnableAppUsageTelemetry Condition="'$(EnableAppUsageTelemetry)' == ''">false</EnableAppUsageTelemetry>
+    <DefineConstants Condition="'$(EnableArrowTimeline)' == 'true'">$(DefineConstants);CHESSKIT_ARROW_TIMELINE</DefineConstants>
     <ApplicationIcon>Assets\Brand\chess-kit-icon.ico</ApplicationIcon>
 	<OutputType Condition="'$(Configuration)' == 'Debug'">Exe</OutputType>
     <OutputType Condition="'$(Configuration)' == 'Release'">WinExe</OutputType>
@@ -55,9 +56,15 @@
   <ItemGroup>
     <Compile Remove="tests\**\*.cs" />
     <InternalsVisibleTo Include="AutoMoveSmokeTest" />
+    <EmbeddedResource Include="Assets\Notation\figurines.ttf" LogicalName="ChessKit.Figurines" />
+    <EmbeddedResource Include="Assets\Type\Nunito.ttf" LogicalName="ChessKit.Nunito" />
+    <EmbeddedResource Include="Assets\Type\OFL.txt" LogicalName="ChessKit.Nunito.License" />
+    <None Update="Assets\Notation\*.sfd;Assets\Notation\*.txt;Assets\Type\OFL.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <EmbeddedResource Include="Assets\lichess_openings\*.tsv" />
+    <EmbeddedResource Include="Assets\lichess_openings\decisions.zip" />
     <EmbeddedResource Include="Assets\AnalysisBoardPieces\*.png" />
     <EmbeddedResource Include="Assets\Brand\chess-kit-icon.ico" />
+    <EmbeddedResource Include="Assets\Brand\startup-knight.jpg" LogicalName="ChessKit.StartupKnight" />
   </ItemGroup>
 
   <ItemGroup>

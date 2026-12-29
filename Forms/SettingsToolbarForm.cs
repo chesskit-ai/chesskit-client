@@ -5,7 +5,7 @@ using WinFormsTimer = System.Windows.Forms.Timer;
 
 namespace ChessKit
 {
-    public sealed class SettingsToolbarForm : Form
+    public sealed partial class SettingsToolbarForm : Form
     {
         private readonly object _lock = new();
         private Rectangle _toolbarRect;
@@ -29,7 +29,10 @@ namespace ChessKit
         // The toolbar is owner-drawn, so WinForms cannot scale it for us.
         // Keep all layout rectangles in 96-DPI logical units and scale the
         // form bounds / paint surface / mouse coordinates at the edge.
-        private float _uiScale = 1f;
+        // Keep the collapsed overlay at its original physical size. The open
+        // panel, including its footer, uses a single logical coordinate space.
+        private float _panelScale = 1f;
+        private float _uiScale => _isExpanded ? _panelScale : _strip.Scale / 100f;
         private bool _regionSignatureValid = false;
         private Size _lastRegionClientSize = Size.Empty;
         private bool _lastRegionDocked = false;
@@ -57,11 +60,8 @@ namespace ChessKit
         // that exact-match is what keeps the engine-name slot sized correctly.
         private Font _freeChipFont;
         private Font _freeLinkFont;
-        private Brush _textBrush;
-        private Brush _metricsBrush;
-        private Brush _backgroundBrush;
-        private Brush _hoverBrush;
-        private Pen _borderPen;
+        private readonly Brush _backgroundBrush;
+        private readonly Pen _borderPen;
 
         // Settings values - match main program defaults
         private bool _boardFlipped = false;
@@ -90,8 +90,14 @@ namespace ChessKit
         private HumanPlayProfile _humanPlayProfile = HumanPlayProfile.Balanced;
         private EvalDisplayMode _evalDisplayMode = EvalDisplayMode.Bar;
         private MoveDisplayMode _moveDisplayMode = MoveDisplayMode.Arrows;
+        internal ArrowAppearance ArrowStyle { get; private set; } = ArrowAppearance.Default;
+        internal PixelAppearance PixelStyle { get; private set; } = PixelAppearance.Default;
+        internal EvaluationAppearance EvalStyle { get; private set; } = EvaluationAppearance.Default;
+        private MoveDisplayMode _preferredMarkers = MoveDisplayMode.Arrows;
         private bool _autoMoveEnabled;
         private AutoMoveMode _autoMoveMode;
+        private AutoMoveTiming _autoTiming = new();
+        internal bool AutoPromote { get; private set; } = true;
         private bool _autoMoveKeyCaptureOpen;
         private bool _showTaskbarIcon = true;
         private bool _showTaskbarWindow = true;
@@ -101,53 +107,15 @@ namespace ChessKit
         private UsageAnalyticsConsent _usageAnalyticsConsent = UsageAnalyticsConsent.Unknown;
         private HotkeyBindings _hotkeys = new();
 
-        private const int ExpandedHeaderTop = 52;
-        private const int ExpandedRowHeight = 40;
-        private const int ExpandedSectionGap = 16;
-        private const int ExpandedCardPadding = 18;
-        private const int ExpandedBottomToolbarHeight = 34;
+        private const int StripHeight = 40;
+        private const int ExpandedBottomToolbarHeight = StripHeight;
         private const int ExpandedScreenMargin = 8;
         private const int ExpandedMaxWindowHeight = 720;
-        private const int ExpandedScrollStep = 80;
-        private const int ExpandedScrollbarWidth = 7;
-        private const int ExpandedScrollbarRightPad = 7;
-        private const int SliderLabelWidth = 150;
-        private const int SliderTrackWidth = 190;
-        private const int SliderValueWidth = 54;
+        private const int ExpandedScrollStep = 72;
+        private const int TwoColumnHeight = TabHeight + 5 + HeadingHeight + 7 * 38 + PanelFoot + ExpandedBottomToolbarHeight;
+        private const int ExpandedScrollbarWidth = 6;
+        private const int ExpandedScrollbarRightPad = 4;
         private const int InfiniteDepthSliderValue = 31;
-        private const int HumanSectionHeight = 156;
-        private const int SpeculativeSectionHeight = 208;
-        private const int AppSectionHeight = 416;
-
-        // Lower-half row grid. Every control inside a row vertically
-        // centers against the row's midline so toggling state never
-        // shifts labels around.
-        private const int LowerCheckboxSize = 18;
-        private const int LowerButtonHeight = 28;
-        private const int LowerButtonWidth = 150;
-        private const int LowerCardHeaderHeight = 38;
-        private const int LowerCardLeftPad = 16;
-        private const int LowerCardRightPad = 16;
-        // Inside Human Engine and Speculative cards, content rows (checkboxes,
-        // labels, buttons) are INDENTED from the section title's left edge so
-        // they read as items belonging to the section rather than sitting
-        // flush against the card border.
-        private const int HumanContentIndent = 16;
-        private const int SpeculativeContentIndent = 16;
-
-        // Rendered widths of labels that we need to position controls AFTER.
-        // These are measured once at construction using the actual labelFont
-        // so the gap is correct regardless of system DPI / font scaling.
-        // (Eyeballed pixel values broke at non-default DPIs.)
-        private int _maxEloLabelWidth = 70;        // safe defaults until measured
-        private int _playProfileLabelWidth = 90;
-        private int _modeLabelWidth = 50;
-        private int _blitzModeLabelWidth = 82;
-        // Gap inserted between the last slider (Hash) and the Max ELO row,
-        // creating a small visual section break. Must match between the
-        // draw flow and the layout/hit-test formulas.
-        private const int SliderToEloGap = 10;
-        private const int AnalysisSliderRowCount = 6;
 
         // Performance metrics
         private double _currentFps = 0;
@@ -228,24 +196,21 @@ namespace ChessKit
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
 
-            Size = ScaleToDevice(new Size(GetCollapsedToolbarWidth(), 32));
+            Size = new Size(PanelWidth, StripHeight);
             // Plain opaque BackColor. The form's shape is set via Region
             // (see UpdateFormRegion), so we don't need transparency tricks
             // - pixels outside the region simply aren't drawn or composited.
-            BackColor = Color.FromArgb(28, 28, 30);
+            BackColor = StripBack;
             DoubleBuffered = true;
 
             // Initialize drawing resources
-            _buttonFont = new Font("Segoe UI", 10f, FontStyle.Regular);
-            _labelFont = new Font("Segoe UI", 9.5f, FontStyle.Regular);
-            _metricsFont = new Font("Consolas", 10f, FontStyle.Bold);
-            _freeChipFont = new Font("Segoe UI Semibold", 7.5f, FontStyle.Bold);
-            _freeLinkFont = new Font("Segoe UI", 8.25f, FontStyle.Regular);
-            _textBrush = new SolidBrush(Color.FromArgb(220, 220, 220));
-            _metricsBrush = new SolidBrush(Color.FromArgb(100, 255, 100));
-            _backgroundBrush = new SolidBrush(Color.FromArgb(255, 35, 35, 38));
-            _hoverBrush = new SolidBrush(Color.FromArgb(60, 100, 100, 100));
-            _borderPen = new Pen(Color.FromArgb(80, 100, 100, 100), 1);
+            _buttonFont = new Font("Segoe UI Semibold", 13f, FontStyle.Regular, GraphicsUnit.Pixel);
+            _labelFont = new Font("Segoe UI", 13.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+            _metricsFont = new Font("Segoe UI Semibold", 12.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+            _freeChipFont = new Font("Segoe UI Semibold", 11f, FontStyle.Regular, GraphicsUnit.Pixel);
+            _freeLinkFont = new Font("Segoe UI", 12f, FontStyle.Regular, GraphicsUnit.Pixel);
+            _backgroundBrush = new SolidBrush(StripBack);
+            _borderPen = new Pen(Color.FromArgb(58, 64, 73));
             _buttonToolTip = new ToolTip
             {
                 ShowAlways = true,
@@ -260,8 +225,7 @@ namespace ChessKit
 
             InitializeButtons();
             RefreshHotkeyTooltips();
-            InitializeLabelMeasurements();
-            Size = ScaleToDevice(new Size(GetCollapsedToolbarWidth(), 32));
+            Size = ScaleToDevice(new Size(GetCollapsedToolbarWidth(), StripHeight));
 
             // Timer for visibility control
             _updateTimer = new WinFormsTimer { Interval = 16 };
@@ -282,7 +246,7 @@ namespace ChessKit
                 if (Visible)
                 {
                     EnsureTopMostZOrder();
-                    Invalidate();
+                    RefreshTimedStatus(DateTime.UtcNow, _isFreeLimited ? FreeTierServerState.CooldownRemainingSeconds : 0);
                 }
             };
             _updateTimer.Start();
@@ -336,6 +300,13 @@ namespace ChessKit
                 _humanPlayProfile = settings.HumanPlayProfile;
                 _evalDisplayMode = settings.EvalDisplayMode;
                 _moveDisplayMode = settings.MoveDisplayMode;
+                ArrowStyle = ArrowAppearance.Read(settings);
+                PlayAudio.Apply(settings);
+                PixelStyle = PixelAppearance.Read(settings);
+                EvalStyle = EvaluationAppearance.Read(settings);
+                _preferredMarkers = _moveDisplayMode == MoveDisplayMode.Pixels ||
+                    _moveDisplayMode == MoveDisplayMode.None && settings.PreferredMarkers == MoveDisplayMode.Pixels
+                    ? MoveDisplayMode.Pixels : MoveDisplayMode.Arrows;
                 _maxDepth = BuildLimits.ClampDepth(settings.ToolbarDepth);
                 _infiniteAnalysis = BuildLimits.AllowInfiniteAnalysis && settings.ToolbarInfiniteAnalysis;
                 _initialDepth = GetEffectiveInitialDepth();
@@ -352,11 +323,17 @@ namespace ChessKit
                 _showTaskbarWindow = settings.ShowTaskbarWindow;
                 _settingsToolbarHidden = settings.SettingsToolbarHidden;
                 _toolbarNetworkStatsEnabled = settings.ToolbarNetworkStatsEnabled;
+                _strip = StripAppearance.Read(settings);
+                HudStyle = HudAppearance.Read(settings);
                 _excludeOverlaysFromCapture = settings.ExcludeOverlaysFromCapture;
                 _usageAnalyticsConsent = settings.UsageAnalyticsConsent;
                 _hotkeys = settings.Hotkeys?.Clone() ?? new HotkeyBindings();
                 _hotkeys.Normalize();
                 _autoMoveMode = settings.AutoMoveMode;
+                AutoPromote = settings.AutoPromote;
+                _autoTiming = new AutoMoveTiming(settings.AutoMoveSmooth, settings.AutoMoveTravelMs,
+                    settings.AutoMoveAdaptive, settings.AutoMoveEasyMs, settings.AutoMoveComplexMs,
+                    settings.AutoMoveVariationMs).Normalized();
             }
             catch (Exception ex)
             {
@@ -380,7 +357,21 @@ namespace ChessKit
             settings.HumanPlayProfile = _humanPlayProfile;
             settings.EvalDisplayMode = _evalDisplayMode;
             settings.MoveDisplayMode = _moveDisplayMode;
+            ArrowStyle.Write(settings);
+            CopyPlaySettings(PlayAudio.Options,settings);
+            settings.CpuLimitPercent=PerformanceBudget.Cpu;
+            settings.GpuCapturePercent=PerformanceBudget.Capture;
+            PixelStyle.Write(settings);
+            EvalStyle.Write(settings);
+            settings.PreferredMarkers = _preferredMarkers;
             settings.AutoMoveMode = _autoMoveMode;
+            settings.AutoPromote = AutoPromote;
+            settings.AutoMoveSmooth = _autoTiming.Smooth;
+            settings.AutoMoveTravelMs = _autoTiming.TravelMs;
+            settings.AutoMoveAdaptive = _autoTiming.Adaptive;
+            settings.AutoMoveEasyMs = _autoTiming.EasyMs;
+            settings.AutoMoveComplexMs = _autoTiming.ComplexMs;
+            settings.AutoMoveVariationMs = _autoTiming.VariationMs;
             settings.ToolbarInitialDepth = GetEffectiveInitialDepth();
             settings.ToolbarDepth = _maxDepth;
             settings.ToolbarInfiniteAnalysis = BuildLimits.AllowInfiniteAnalysis && _infiniteAnalysis;
@@ -397,6 +388,8 @@ namespace ChessKit
             settings.ShowTaskbarWindow = _showTaskbarWindow;
             settings.SettingsToolbarHidden = _settingsToolbarHidden;
             settings.ToolbarNetworkStatsEnabled = _toolbarNetworkStatsEnabled;
+            _strip.Save(settings);
+            HudStyle.Save(settings);
             settings.ExcludeOverlaysFromCapture = _excludeOverlaysFromCapture;
             // The toolbar is constructed before first-run onboarding. Until the
             // startup flow synchronizes its resolved choice below, never let the
@@ -725,6 +718,7 @@ namespace ChessKit
         public EvalDisplayMode GetEvalDisplayMode() => _evalDisplayMode;
         public MoveDisplayMode GetMoveDisplayMode() => _moveDisplayMode;
         public AutoMoveMode GetAutoMoveMode() => _autoMoveMode;
+        internal AutoMoveTiming GetAutoMoveTiming() => _autoTiming;
         internal bool AutoMoveSettingsOpen => _isExpanded || _autoMoveKeyCaptureOpen;
 
         public void SyncAutoMoveState(bool enabled)
@@ -748,8 +742,8 @@ namespace ChessKit
         internal HotkeyBindings GetHotkeyBindings() => _hotkeys.Clone();
         public bool IsHumanEngineSelected() => IsHumanEngineName(_selectedEngineName);
         public int GetCurrentToolbarHeight() => _isExpanded
-            ? Math.Max(ScaleToDevice(32), Height)
-            : ScaleToDevice(32);
+            ? Math.Max(ScaleToDevice(StripHeight), Height)
+            : ScaleToDevice(StripHeight);
 
         private void RefreshDpiScale()
         {
@@ -763,28 +757,14 @@ namespace ChessKit
                 dpi = 96;
             }
 
-            // Keep the toolbar layout in real pixels. The expanded settings
-            // panel has a carefully tuned fixed layout; scaling the whole paint
-            // surface at high DPI creates large dead zones and missing rows.
-            _uiScale = 1f;
+            _panelScale = PanelScale(dpi, Screen.FromControl(this).WorkingArea.Size);
         }
+
+        private static float PanelScale(int dpi, Size screen) =>
+            Math.Max(1f, Math.Min(dpi / 96f, Math.Min(screen.Width / 360f, screen.Height / 224f)));
 
         private int ScaleToDevice(int logical) => (int)Math.Round(logical * _uiScale, MidpointRounding.AwayFromZero);
         private int ScaleToLogical(int device) => (int)Math.Round(device / _uiScale, MidpointRounding.AwayFromZero);
-
-        // The toolbar deliberately keeps its layout in real pixels (_uiScale == 1)
-        // so the expanded panel's tuned layout survives high DPI. But GDI+ renders
-        // point-size fonts larger as DPI rises, so any slot that must hold *text*
-        // (the FPS slot, the engine indicator, the free chip / read-more link) has
-        // to grow with DPI or the text overflows its fixed slot and gets ellipsized
-        // (e.g. "Stockfish…" at 175% scaling). Scale text-slot widths by the DPI.
-        private float GetTextDpiScale()
-        {
-            int dpi = 96;
-            try { dpi = Math.Max(96, DeviceDpi); } catch { }
-            return dpi / 96f;
-        }
-        private int ScaleTextWidth(int logical) => (int)Math.Ceiling(logical * GetTextDpiScale());
 
         private Size ScaleToDevice(Size logical) => new(
             Math.Max(1, ScaleToDevice(logical.Width)),
@@ -799,10 +779,6 @@ namespace ChessKit
             Math.Max(1, ScaleToLogical(ClientSize.Width)),
             Math.Max(1, ScaleToLogical(ClientSize.Height)));
 
-        private int GetExpandedContentHeight()
-        {
-            return GetAppSectionRect().Bottom + 14;
-        }
 
         private int GetExpandedViewportHeight()
         {
@@ -842,10 +818,15 @@ namespace ChessKit
                 return false;
 
             int oldOffset = _expandedScrollOffset;
-            _expandedScrollOffset = Math.Clamp(_expandedScrollOffset + logicalDelta, 0, GetMaxExpandedScrollOffset());
+            // Even the shortest viewport must not skip a complete control.
+            int step = Math.Max(1, GetExpandedViewportHeight() - TabHeight - TallRow);
+            _expandedScrollOffset = Math.Clamp(oldOffset + Math.Clamp(logicalDelta, -step, step), 0, GetMaxExpandedScrollOffset());
             if (_expandedScrollOffset == oldOffset)
                 return false;
 
+            _hoveredAppAction = null;
+            _buttonToolTip.Hide(this);
+            _visibleTooltipText = "";
             Invalidate();
             return true;
         }
@@ -859,7 +840,7 @@ namespace ChessKit
         private Point GetExpandedContentHitTestPoint(Point rawClientPoint)
         {
             Point hitTestPoint = GetToolbarHitTestPoint(rawClientPoint);
-            if (_isExpanded && hitTestPoint.Y >= 0 && hitTestPoint.Y < GetExpandedViewportHeight())
+            if (_isExpanded && hitTestPoint.Y >= TabHeight && hitTestPoint.Y < GetExpandedViewportHeight())
             {
                 hitTestPoint.Y += _expandedScrollOffset;
             }
@@ -878,9 +859,14 @@ namespace ChessKit
                 workingArea = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
             }
 
+            return FitToolbar(target, workingArea);
+        }
+
+        private Rectangle FitToolbar(Rectangle target, Rectangle workingArea)
+        {
             int margin = ScaleToDevice(ExpandedScreenMargin);
             int minX = workingArea.Left + margin;
-            int maxWidth = Math.Max(ScaleToDevice(260), workingArea.Width - margin * 2);
+            int maxWidth = Math.Max(1, workingArea.Width - margin * 2);
             if (target.Width > maxWidth)
                 target.Width = maxWidth;
 
@@ -890,12 +876,15 @@ namespace ChessKit
             int desiredHeight = target.Height;
             if (_isExpanded)
             {
-                int screenMaxHeight = Math.Max(ScaleToDevice(160), workingArea.Height - margin * 2);
+                int screenMaxHeight = Math.Max(1, workingArea.Height - margin * 2);
                 int preferredMaxHeight = Math.Min(
                     ScaleToDevice(ExpandedMaxWindowHeight),
                     (int)Math.Round(workingArea.Height * 0.78, MidpointRounding.AwayFromZero));
-                int maxHeight = Math.Min(screenMaxHeight, Math.Max(ScaleToDevice(320), preferredMaxHeight));
-                desiredHeight = Math.Min(target.Height, maxHeight);
+                int maxHeight = Math.Min(screenMaxHeight, Math.Max(ScaleToDevice(TwoColumnHeight), preferredMaxHeight));
+                // Use the constrained width, not the previous (often collapsed)
+                // window. Wrapping must be correct on the first frame.
+                int width = ScaleToLogical(target.Width) - 2 * _dockedContentOffsetX;
+                desiredHeight = Math.Min(ScaleToDevice(PanelHeightForWidth(width, ScaleToLogical(maxHeight))), maxHeight);
                 target.Height = desiredHeight;
             }
 
@@ -914,10 +903,8 @@ namespace ChessKit
         private void ResizeToolbarForCurrentDpi()
         {
             var topLeft = Location;
-            int logicalWidth = _isExpanded
-                ? Math.Max(GetCollapsedToolbarWidth(), ScaleToLogical(Math.Max(Width, 1)))
-                : GetCollapsedToolbarWidth();
-            int logicalHeight = _isExpanded ? GetExpandedToolbarHeight() : 32;
+            int logicalWidth = (_isExpanded ? PanelWidth : GetCollapsedToolbarWidth()) + 2 * _dockedContentOffsetX;
+            int logicalHeight = _isExpanded ? GetExpandedToolbarHeight() : StripHeight;
             var target = new Rectangle(topLeft, ScaleToDevice(new Size(logicalWidth, logicalHeight)));
             target = ConstrainToolbarTargetToWorkingArea(target, Bounds == Rectangle.Empty ? target : Bounds);
             Bounds = target;
@@ -947,249 +934,21 @@ namespace ChessKit
             return engineName.Contains("human", StringComparison.OrdinalIgnoreCase);
         }
 
-        private int GetExpandedToolbarHeight()
+        private int GetExpandedToolbarHeight() => PanelHeightForWidth(ContentWidth, int.MaxValue);
+
+        private int PanelHeightForWidth(int width, int limit)
         {
-            return GetExpandedContentHeight() + ExpandedBottomToolbarHeight;
+            const int footer = PanelFoot + ExpandedBottomToolbarHeight;
+            if (_settingsTab < 4 && width >= TwoColumnMin && limit >= TwoColumnHeight) return TwoColumnHeight;
+            // End a short viewport between controls. Scrolling still reaches every
+            // row, and a single column doesn't reserve space for absent options.
+            int bottom = LayoutRows(width)
+                .Where(r => r.Kind != SettingKind.Heading && r.Bounds.Bottom <= limit - footer)
+                .Select(r => r.Bounds.Bottom).DefaultIfEmpty(limit - footer).Max();
+            return bottom + footer;
         }
 
-        private void InitializeLabelMeasurements()
-        {
-            // Measure rendered text widths once so layout code can position
-            // checkboxes/buttons immediately after labels without overlapping.
-            // We use a temporary Graphics with the same TextRenderingHint that
-            // OnPaint uses, so the measurements match the actual draw.
-            try
-            {
-                using var bmp = new Bitmap(1, 1);
-                using var g = Graphics.FromImage(bmp);
-                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-                _maxEloLabelWidth = (int)Math.Ceiling(g.MeasureString("Max ELO", _labelFont).Width);
-                _playProfileLabelWidth = (int)Math.Ceiling(g.MeasureString("Play Profile", _labelFont).Width);
-                _modeLabelWidth = (int)Math.Ceiling(g.MeasureString("Mode", _labelFont).Width);
-                _blitzModeLabelWidth = (int)Math.Ceiling(g.MeasureString("Blitz Mode", _labelFont).Width);
-            }
-            catch
-            {
-                // Keep the conservative defaults if measurement fails for any reason.
-            }
-        }
 
-        private void InitializeButtons()
-        {
-            int x = 10;
-            int y = 4;
-
-            // Main menu button
-            _buttons.Add(new ToolbarButton
-            {
-                IconPaths = IconRenderer.Paths.Menu,
-                IconActivePaths = IconRenderer.Paths.ChevronUp,
-                Tooltip = "Settings Menu",
-                Bounds = new Rectangle(x, y, 28, 24),
-                Action = () => ToggleExpanded(),
-                Type = ButtonType.Toggle
-            });
-            x += 33;
-
-            // Exit button
-            _buttons.Add(new ToolbarButton
-            {
-                IconPaths = IconRenderer.Paths.Close,
-                Tooltip = "Exit Application",
-                Bounds = new Rectangle(x, y, 28, 24),
-                Action = () => ExitApplication(),
-                Type = ButtonType.Button
-            });
-            x += 33;
-
-            // Separator
-            x += 5;
-
-            // Analyze as White (F2)
-            _buttons.Add(new ToolbarButton
-            {
-                Text = "W",
-                Tooltip = "Analyze as White (F2)",
-                Bounds = new Rectangle(x, y, 26, 24),
-                Action = () => ToggleAnalysisWhite(),
-                Type = ButtonType.Toggle,
-                IsActive = _analysisWhite,
-                IsWhiteButton = true
-            });
-            x += 31;
-
-            // Analyze as Black (F4)
-            _buttons.Add(new ToolbarButton
-            {
-                Text = "B",
-                Tooltip = "Analyze as Black (F4)",
-                Bounds = new Rectangle(x, y, 26, 24),
-                Action = () => ToggleAnalysisBlack(),
-                Type = ButtonType.Toggle,
-                IsActive = _analysisBlack,
-                IsBlackButton = true
-            });
-            x += 31;
-
-            // W+B button width is auto-measured. Hardcoding it produced
-            // wrong widths at different DPIs - too narrow at 200% (text
-            // clipped) or too wide at 100% (visually unbalanced). The font
-            // size already scales with DPI, so measuring the rendered text
-            // gives a width that's correct at any scaling.
-            int wPlusBWidth;
-            using (var measureBitmap = new Bitmap(1, 1))
-            using (var tmpG = Graphics.FromImage(measureBitmap))
-            using (var boldFont = new Font(_buttonFont.FontFamily, _buttonFont.Size + 1, FontStyle.Bold))
-            {
-                // The active-state W+B is drawn bold one size up, so measure
-                // that worst case - it's the widest the text ever gets.
-                SizeF measured = tmpG.MeasureString("W+B", boldFont);
-                // 14px horizontal padding (7 each side) gives the text
-                // breathing room without being noticeably wider than W or B.
-                wPlusBWidth = Math.Max(48, (int)Math.Ceiling(measured.Width) + 14);
-            }
-            _buttons.Add(new ToolbarButton
-            {
-                Text = "W+B",
-                Tooltip = $"Analyze Both Sides ({_hotkeys.AnalyzeBoth})",
-                Bounds = new Rectangle(x, y, wPlusBWidth, 24),
-                Action = () => ToggleAnalysisBoth(),
-                Type = ButtonType.Toggle,
-                IsActive = _analysisBoth
-            });
-            x += wPlusBWidth + 5;
-
-            // Separator
-            x += 5;
-
-            // Flip board button
-            _buttons.Add(new ToolbarButton
-            {
-                IconPaths = IconRenderer.Paths.ArrowUpDown,
-                Tooltip = "Flip Board",
-                Bounds = new Rectangle(x, y, 28, 24),
-                Action = () => ToggleFlipBoard(),
-                Type = ButtonType.Toggle,
-                SettingKey = "BoardFlipped",
-                IsActive = _boardFlipped
-            });
-            x += 33;
-
-            // Separator
-            x += 5;
-
-            // Move-display selector stays visible without opening settings.
-            _buttons.Add(new ToolbarButton
-            {
-                IconPaths = IconRenderer.Paths.ArrowUpRight,
-                Tooltip = _moveDisplayMode == MoveDisplayMode.Arrows ? "Hide arrows" : "Show arrows",
-                Bounds = new Rectangle(x, y, 28, 24),
-                Action = () => ToggleMoveDisplayMode(MoveDisplayMode.Arrows),
-                Type = ButtonType.Toggle,
-                SettingKey = "MoveDisplayArrows",
-                IsActive = _moveDisplayMode == MoveDisplayMode.Arrows
-            });
-            x += 29;
-            _buttons.Add(new ToolbarButton
-            {
-                IconPaths = IconRenderer.Paths.SquareDot,
-                Tooltip = _moveDisplayMode == MoveDisplayMode.Pixels ? "Hide pixels" : "Show pixels",
-                Bounds = new Rectangle(x, y, 28, 24),
-                Action = () => ToggleMoveDisplayMode(MoveDisplayMode.Pixels),
-                Type = ButtonType.Toggle,
-                SettingKey = "MoveDisplayPixels",
-                IsActive = _moveDisplayMode == MoveDisplayMode.Pixels
-            });
-            x += 33;
-
-            _buttons.Add(new ToolbarButton
-            {
-                IconPaths = IconRenderer.Paths.MousePointer,
-                Tooltip = "Auto move (Esc to stop)",
-                Bounds = new Rectangle(x, y, 28, 24),
-                Action = () => SettingChanged?.Invoke("AutoMoveEnabled", !_autoMoveEnabled),
-                Type = ButtonType.Toggle,
-                SettingKey = "AutoMove",
-                IsActive = _autoMoveEnabled
-            });
-            x += 33;
-
-            // Eval bar toggle
-            _buttons.Add(new ToolbarButton
-            {
-                IconPaths = IconRenderer.Paths.BarChart,
-                Tooltip = "Eval Bar (F9)",
-                Bounds = new Rectangle(x, y, 28, 24),
-                Action = () => ToggleEvalBar(),
-                Type = ButtonType.Toggle,
-                SettingKey = "ShowEvalBar",
-                IsActive = _showEvalBar
-            });
-            x += 33;
-
-            // Engine lines toggle
-            _buttons.Add(new ToolbarButton
-            {
-                IconPaths = IconRenderer.Paths.List,
-                Tooltip = "Engine Lines (F8)",
-                Bounds = new Rectangle(x, y, 28, 24),
-                Action = () => ToggleEngineLines(),
-                Type = ButtonType.Toggle,
-                SettingKey = "ShowEngineLines",
-                IsActive = _showEngineLines
-            });
-            x += 33;
-
-            // Coach overlay toggle
-            _buttons.Add(new ToolbarButton
-            {
-                IconPaths = IconRenderer.Paths.Coach,
-                Tooltip = "Coach Mode",
-                Bounds = new Rectangle(x, y, 28, 24),
-                Action = () => ToggleCoachMode(),
-                Type = ButtonType.Toggle,
-                SettingKey = "CoachMode",
-                IsActive = _coachModeEnabled
-            });
-            x += 33;
-
-            // Separator
-            x += 5;
-
-            // Engine selector button
-            _buttons.Add(new ToolbarButton
-            {
-                IconPaths = IconRenderer.Paths.Cpu,
-                Tooltip = "Select Engine",
-                Bounds = new Rectangle(x, y, 28, 24),
-                Action = () => ShowEngineDropdownMenu(new Rectangle(x, y + 24, 150, 200)),
-                Type = ButtonType.Dropdown
-            });
-            x += 33;
-
-            _buttons.Add(new ToolbarButton
-            {
-                IconPaths = IconRenderer.Paths.SquarePen,
-                Tooltip = "Open Analysis Board",
-                Bounds = new Rectangle(x, y, 28, 24),
-                Action = () => OpenAnalysisBoardFromToolbar(),
-                Type = ButtonType.Button
-            });
-            x += 33;
-
-            // Debug HUD toggle - small floating window with FPS, capture mode,
-            // engine, exec mode, tracking state. Useful for diagnosing what
-            // the app is currently doing without the full debug console.
-            _buttons.Add(new ToolbarButton
-            {
-                IconPaths = IconRenderer.Paths.Gauge,
-                Tooltip = "Toggle Debug HUD",
-                Bounds = new Rectangle(x, y, 28, 24),
-                Action = () => ToggleDebugHud(),
-                Type = ButtonType.Toggle,
-                IsActive = _debugHudVisible
-            });
-        }
 
         private void DismissTransientUi()
         {
@@ -1225,12 +984,13 @@ namespace ChessKit
             if (_isExpanded)
             {
                 _isExpanded = false;
+                ApplyStripOpacity();
 
                 if (_toolbarRect != Rectangle.Empty)
                 {
                     var topLeft = new Point(_toolbarRect.X, _toolbarRect.Y);
-                    int newW = GetCollapsedToolbarWidth();
-                    Size = new Size(newW, 32);
+                    int newW = GetCollapsedToolbarWidth() + 2 * _dockedContentOffsetX;
+                    Size = ScaleToDevice(new Size(newW, StripHeight));
                     Location = topLeft;
                     _toolbarRect = Bounds;
                     _currentDisplayRect = Bounds;
@@ -1290,17 +1050,10 @@ namespace ChessKit
             int ex = (int)GetWindowLong(Handle, GWL_EXSTYLE);
             ex |= WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
             SetWindowLong(Handle, GWL_EXSTYLE, (IntPtr)ex);
-
-            // Form-wide 92% opacity - gives the toolbar a slight see-through
-            // effect over the window content beneath. The toolbar's actual
-            // shape (concave-corner tab when docked) is established by
-            // SetFormRegion, NOT by a transparency colorkey, so we can
-            // avoid the colorkey-anti-aliasing artifacts that produced
-            // visible colored edges.
-            SetLayeredWindowAttributes(Handle, 0, 235, LWA_ALPHA);
+            // Use a single nearly opaque surface so light backgrounds do not wash out the symbols.
+            ApplyStripOpacity();
 
             RefreshDpiScale();
-            InitializeLabelMeasurements();
             _regionSignatureValid = false;
             ResizeToolbarForCurrentDpi();
         }
@@ -1309,7 +1062,6 @@ namespace ChessKit
         {
             base.OnDpiChanged(e);
             RefreshDpiScale();
-            InitializeLabelMeasurements();
             _regionSignatureValid = false;
             ResizeToolbarForCurrentDpi();
         }
@@ -1329,6 +1081,7 @@ namespace ChessKit
                 {
                     _shouldBeVisible = false;
                     _isExpanded = false;
+                    ApplyStripOpacity();
                     _expandedScrollOffset = 0;
                     _scrollbarDragging = false;
                     SettingChanged?.Invoke("MenuExpanded", false);
@@ -1352,6 +1105,7 @@ namespace ChessKit
                 if (!visible && _isExpanded)
                 {
                     _isExpanded = false;
+                    ApplyStripOpacity();
                     _expandedScrollOffset = 0;
                     _scrollbarDragging = false;
                     SettingChanged?.Invoke("MenuExpanded", false);
@@ -1365,26 +1119,41 @@ namespace ChessKit
             }
         }
 
+        internal void UpdateGridPosition(OpenCvSharp.Rect active, OpenCvSharp.Rect[] boards, Rectangle window)
+        {
+            if (InvokeRequired) { BeginInvoke(new Action(() => UpdateGridPosition(active, boards, window))); return; }
+            lock (_lock)
+            {
+                var area = Rectangle.Intersect(Screen.FromRectangle(new Rectangle(active.X, active.Y, active.Width, active.Height)).WorkingArea, window);
+                if (area.IsEmpty) area = window;
+                int width = _isExpanded ? ScaleToDevice(PanelWidth) : Math.Min(ScaleToDevice(GetCollapsedToolbarWidth()), area.Width);
+                var target = BoardGrid.ToolbarAnchor(active, boards, area, width, ScaleToDevice(StripHeight));
+                if (_isExpanded) target.Height = ScaleToDevice(GetExpandedToolbarHeight());
+                _isDockedToWindow = false;
+                _dockedContentOffsetX = 0;
+                SetSmoothPositionTarget(ConstrainToolbarTargetToWorkingArea(target,
+                    new Rectangle(active.X, active.Y, active.Width, active.Height)));
+            }
+        }
+
         public void UpdatePosition(Rectangle boardRect)
         {
             if (InvokeRequired) { BeginInvoke(new Action(() => UpdatePosition(boardRect))); return; }
 
             lock (_lock)
             {
-                int collapsedHeight = ScaleToDevice(32);
-                int expandedHeight = ScaleToDevice(GetExpandedToolbarHeight());
-                const int toolbarMargin = 6;
+                int collapsedHeight = ScaleToDevice(StripHeight);
                 int boardWidthLogical = ScaleToLogical(boardRect.Width);
 
                 int toolbarWidthLogical = _isExpanded
-                    ? Math.Max(720, Math.Min(boardWidthLogical + 120, 820))
+                    ? PanelWidth
                     : Math.Min(GetCollapsedToolbarWidth(), Math.Max(420, boardWidthLogical + 40));
                 int toolbarWidth = ScaleToDevice(toolbarWidthLogical);
                 int xOffset = (boardRect.Width - toolbarWidth) / 2;
 
-                int topY = boardRect.Y + ScaleToDevice(toolbarMargin) - ScaleToDevice(40);
+                int topY = boardRect.Y - collapsedHeight - ScaleToDevice(2);
 
-                int h = _isExpanded ? expandedHeight : collapsedHeight;
+                int h = collapsedHeight; // FitToolbar sizes the panel after the width clamp.
 
                 var newTarget = new Rectangle(
                     boardRect.X + xOffset,
@@ -1414,17 +1183,16 @@ namespace ChessKit
 
             lock (_lock)
             {
-                int collapsedHeight = ScaleToDevice(32);
-                int expandedHeight = ScaleToDevice(GetExpandedToolbarHeight());
+                int collapsedHeight = ScaleToDevice(StripHeight);
                 // Concave wings extend outside the visual toolbar area to
                 // bridge into the window edge. The form's bounds need to
                 // include those wings or they'll be clipped.
                 const int topConcaveRadius = 8;
                 int windowWidthLogical = ScaleToLogical(windowRect.Width);
 
-                int h = _isExpanded ? expandedHeight : collapsedHeight;
+                int h = collapsedHeight;
                 int toolbarVisualWidthLogical = _isExpanded
-                    ? Math.Max(720, Math.Min(windowWidthLogical, 860))
+                    ? PanelWidth
                     : Math.Min(GetCollapsedToolbarWidth(), Math.Max(420, windowWidthLogical - 24));
                 int toolbarBoundsWidth = ScaleToDevice(toolbarVisualWidthLogical + topConcaveRadius * 2);
                 int xOffset = (windowRect.Width - toolbarBoundsWidth) / 2;
@@ -1528,6 +1296,11 @@ namespace ChessKit
                     matrix.Scale(_uiScale, _uiScale);
                     scaledPath.Transform(matrix);
                     replacement = new Region(scaledPath);
+                }
+                else if (clientSize.Width > 16 && clientSize.Height > 16)
+                {
+                    using var frame = GetRoundedRectangle(ClientRectangle, 8);
+                    replacement = new Region(frame);
                 }
 
                 Region? oldRegion = Region;
@@ -1635,15 +1408,18 @@ namespace ChessKit
         private void ToggleExpanded()
         {
             _isExpanded = !_isExpanded;
+            ApplyStripOpacity();
+            _expandedScrollOffset = 0;
+            _hoveredAppAction = null;
             _buttonToolTip.Hide(this);
             _visibleTooltipText = "";
             _hoveredButton = null;
 
             if (_toolbarRect != Rectangle.Empty)
             {
-                var topLeft = new Point(_toolbarRect.X, _toolbarRect.Y);
-                int newH = _isExpanded ? GetExpandedToolbarHeight() : 32;
-                int newW = _isExpanded ? ScaleToLogical(_toolbarRect.Width) : GetCollapsedToolbarWidth();
+                int newH = _isExpanded ? GetExpandedToolbarHeight() : StripHeight;
+                int newW = (_isExpanded ? PanelWidth : GetCollapsedToolbarWidth()) + 2 * _dockedContentOffsetX;
+                var topLeft = new Point(_toolbarRect.X + (_toolbarRect.Width - ScaleToDevice(newW)) / 2, _toolbarRect.Y);
 
                 var target = new Rectangle(topLeft, ScaleToDevice(new Size(newW, newH)));
                 target = ConstrainToolbarTargetToWorkingArea(target, _toolbarRect);
@@ -1745,7 +1521,7 @@ namespace ChessKit
 
             var evalButton = _buttons.FirstOrDefault(b => b.SettingKey == "ShowEvalBar");
             if (evalButton != null)
-                evalButton.Tooltip = $"Eval Bar ({_hotkeys.ToggleEvalBar})";
+                evalButton.Tooltip = $"Evaluation {_evalDisplayMode.ToString().ToLowerInvariant()} ({_hotkeys.ToggleEvalBar})";
 
             var linesButton = _buttons.FirstOrDefault(b => b.SettingKey == "ShowEngineLines");
             if (linesButton != null)
@@ -1759,27 +1535,17 @@ namespace ChessKit
             SettingChanged?.Invoke("SpeculativeAnalysisEnabled", _speculativeAnalysisEnabled);
         }
 
-        private void CycleSpeculativeMode()
+        private void SetSpeculativeMode(SpeculativeAnalysisMode selection)
         {
-            _speculativeAnalysisMode = _speculativeAnalysisMode switch
-            {
-                SpeculativeAnalysisMode.Conservative => SpeculativeAnalysisMode.Balanced,
-                SpeculativeAnalysisMode.Balanced => SpeculativeAnalysisMode.Aggressive,
-                _ => SpeculativeAnalysisMode.Conservative
-            };
+            _speculativeAnalysisMode = selection;
 
             SaveAppSettings();
             SettingChanged?.Invoke("SpeculativeAnalysisMode", _speculativeAnalysisMode);
         }
 
-        private void CycleBlitzMode()
+        private void SetBlitzMode(BlitzModeSetting selection)
         {
-            _blitzMode = _blitzMode switch
-            {
-                BlitzModeSetting.Auto => BlitzModeSetting.On,
-                BlitzModeSetting.On => BlitzModeSetting.Off,
-                _ => BlitzModeSetting.Auto
-            };
+            _blitzMode = selection;
 
             SaveAppSettings();
             SettingChanged?.Invoke("BlitzMode", _blitzMode);
@@ -1799,14 +1565,9 @@ namespace ChessKit
             SettingChanged?.Invoke("HumanAdaptiveEnabled", _humanAdaptiveEnabled);
         }
 
-        private void CycleHumanPlayProfile()
+        private void SetHumanPlayProfile(HumanPlayProfile selection)
         {
-            _humanPlayProfile = _humanPlayProfile switch
-            {
-                HumanPlayProfile.Human => HumanPlayProfile.Balanced,
-                HumanPlayProfile.Balanced => HumanPlayProfile.Hard,
-                _ => HumanPlayProfile.Human
-            };
+            _humanPlayProfile = selection;
 
             SaveAppSettings();
             SettingChanged?.Invoke("HumanPlayProfile", _humanPlayProfile);
@@ -1818,30 +1579,27 @@ namespace ChessKit
                 ? EvalDisplayMode.Notch
                 : EvalDisplayMode.Bar;
 
+            RefreshHotkeyTooltips();
             SaveAppSettings();
             SettingChanged?.Invoke("EvalDisplayMode", _evalDisplayMode);
         }
 
-        private void ToggleMoveDisplayMode(MoveDisplayMode mode) =>
-            SelectMoveDisplayMode(_moveDisplayMode == mode ? MoveDisplayMode.None : mode);
+        private void ToggleMarkers()
+        {
+            if (!_coachModeEnabled)
+                SelectMoveDisplayMode(_moveDisplayMode==MoveDisplayMode.None ? _preferredMarkers : MoveDisplayMode.None);
+        }
 
         private void SelectMoveDisplayMode(MoveDisplayMode mode)
         {
-            if (_moveDisplayMode == mode)
-                return;
-
-            _moveDisplayMode = mode;
-            var arrowsButton = _buttons.FirstOrDefault(b => b.SettingKey == "MoveDisplayArrows");
-            var pixelsButton = _buttons.FirstOrDefault(b => b.SettingKey == "MoveDisplayPixels");
-            if (arrowsButton != null)
+            if (_moveDisplayMode==mode) return;
+            _moveDisplayMode=mode;
+            if (mode!=MoveDisplayMode.None) _preferredMarkers=mode;
+            var button=_buttons.FirstOrDefault(b=>b.SettingKey=="Markers");
+            if (button!=null)
             {
-                arrowsButton.IsActive = mode == MoveDisplayMode.Arrows;
-                arrowsButton.Tooltip = arrowsButton.IsActive ? "Hide arrows" : "Show arrows";
-            }
-            if (pixelsButton != null)
-            {
-                pixelsButton.IsActive = mode == MoveDisplayMode.Pixels;
-                pixelsButton.Tooltip = pixelsButton.IsActive ? "Hide pixels" : "Show pixels";
+                button.IsActive=mode!=MoveDisplayMode.None;
+                button.Tooltip=MarkerTooltip();
             }
 
             SaveAppSettings();
@@ -1984,26 +1742,14 @@ namespace ChessKit
                 ToolbarButton? newHover = null;
                 foreach (var button in _buttons)
                 {
-                    if (button.Bounds.Contains(hitTestPos))
+                    if ((!_isExpanded || hitTestPos.Y >= GetExpandedViewportHeight()) && button.Bounds.Contains(hitTestPos))
                     {
                         newHover = button;
                         break;
                     }
                 }
 
-                string? newAppHover = null;
-                if (_isExpanded)
-                {
-                    if (GetKeyBindingsButtonRect().Contains(contentHitTestPos)) newAppHover = "keys";
-                    else if (GetAutoMoveModeRect(AutoMoveMode.FullAuto).Contains(contentHitTestPos)) newAppHover = "autoFull";
-                    else if (GetAutoMoveModeRect(AutoMoveMode.SemiAuto).Contains(contentHitTestPos)) newAppHover = "autoSemi";
-                    else if (GetAutoMoveKeyRect().Contains(contentHitTestPos)) newAppHover = "autoKey";
-                    else if (GetEvalDisplayModeButtonRect().Contains(contentHitTestPos)) newAppHover = "evalmode";
-                    else if (GetHardwareIdButtonRect().Contains(contentHitTestPos)) newAppHover = "hwid";
-                    else if (GetLicenseStatusButtonRect().Contains(contentHitTestPos)) newAppHover = "license";
-                    else if (GetAboutButtonRect().Contains(contentHitTestPos)) newAppHover = "about";
-                    else if (GetWebsiteButtonRect().Contains(contentHitTestPos)) newAppHover = "website";
-                }
+                string? newAppHover = _isExpanded ? PanelHover(hitTestPos, contentHitTestPos) : null;
 
                 bool newDotHover = newHover == null && _dotHitRect.Contains(hitTestPos);
                 // Bottom-strip free/connection cluster hovers (only meaningful when
@@ -2024,7 +1770,7 @@ namespace ChessKit
                 // already showing). A hovered button wins; otherwise the free
                 // chip / signal bars / connection dot show their explainer;
                 // otherwise hide any tooltip.
-                if (newHover != null)
+                if (newHover != null || newAppHover != null)
                     UpdateHoverTooltip(newHover, _lastMousePos);
                 else if (overChip)
                     ShowSimpleTooltip(GetFreeChipTooltip());
@@ -2041,8 +1787,16 @@ namespace ChessKit
             {
                 Point rawClickPos = GetSignedPointFromLParam(m.LParam);
                 Point clickPos = GetToolbarHitTestPoint(rawClickPos);
-                Point contentClickPos = GetExpandedContentHitTestPoint(rawClickPos);
-                int x = contentClickPos.X;
+                // Do not hit the collapsed buttons at their old coordinates before
+                // the first paint after expanding or switching pages.
+                if (_isExpanded && clickPos.Y < GetExpandedViewportHeight())
+                {
+                    if (!HandleExpandedScrollbarMouseDown(clickPos))
+                        HandlePanelClick(clickPos, GetExpandedContentHitTestPoint(rawClickPos));
+                    Invalidate();
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
 
                 foreach (var button in _buttons)
                 {
@@ -2079,231 +1833,6 @@ namespace ChessKit
                     return;
                 }
 
-                if (_isExpanded)
-                {
-                    if (HandleExpandedScrollbarMouseDown(clickPos))
-                    {
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    if (HandleAutoMoveSettingsClick(contentClickPos))
-                    {
-                        Invalidate();
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    var coachCardRect = GetCoachCardCheckboxRect();
-                    if (coachCardRect.Contains(contentClickPos))
-                    {
-                        ToggleCoachCard();
-                        Invalidate();
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    // Check for ELO limit checkbox click
-                    var checkboxRect = GetEloCheckboxRect();
-                    if (checkboxRect.Contains(contentClickPos))
-                    {
-                        _eloLimitEnabled = !_eloLimitEnabled;
-                        SaveAppSettings();
-                        SettingChanged?.Invoke("EloLimitEnabled", _eloLimitEnabled);
-
-                        if (_eloLimitEnabled)
-                        {
-                            SettingChanged?.Invoke("MaxEloRating", _maxEloRating);
-                        }
-
-                        Invalidate();
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    var speculativeRect = GetSpeculativeSectionRect();
-                    int speculativeSectionX = speculativeRect.X + 18;
-                    int speculativeSectionY = speculativeRect.Y + 50;
-
-                    var speculativeCheckboxRect = GetSpeculativeCheckboxRect(speculativeSectionX, speculativeSectionY);
-                    if (speculativeCheckboxRect.Contains(contentClickPos))
-                    {
-                        ToggleSpeculativeAnalysis();
-                        Invalidate();
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    var speculativeModeRect = GetSpeculativeModeButtonRect(speculativeSectionX, speculativeSectionY);
-                    if (speculativeModeRect.Contains(contentClickPos))
-                    {
-                        CycleSpeculativeMode();
-                        Invalidate();
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    var blitzModeRect = GetBlitzModeButtonRect(speculativeSectionX, speculativeSectionY);
-                    if (blitzModeRect.Contains(contentClickPos))
-                    {
-                        CycleBlitzMode();
-                        Invalidate();
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    if (ShowBulletProfileRow)
-                    {
-                        var bulletProfileRect = GetBulletProfileCheckboxRect(speculativeSectionX, speculativeSectionY);
-                        if (bulletProfileRect.Contains(contentClickPos))
-                        {
-                            ToggleBulletProfile();
-                            Invalidate();
-                            m.Result = IntPtr.Zero;
-                            return;
-                        }
-                    }
-
-                    var taskbarIconRect = GetTaskbarIconCheckboxRect();
-                    if (taskbarIconRect.Contains(contentClickPos))
-                    {
-                        ToggleTaskbarIconSetting();
-                        Invalidate();
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    if (ShowTaskbarWindowRow)
-                    {
-                        var taskbarWindowRect = GetShowTaskbarWindowCheckboxRect();
-                        if (taskbarWindowRect.Contains(contentClickPos))
-                        {
-                            ToggleShowTaskbarWindowSetting();
-                            Invalidate();
-                            m.Result = IntPtr.Zero;
-                            return;
-                        }
-                    }
-
-                    var toolbarVisibleRect = GetSettingsToolbarVisibilityCheckboxRect();
-                    if (toolbarVisibleRect.Contains(contentClickPos))
-                    {
-                        ToggleSettingsToolbarVisibilitySetting();
-                        Invalidate();
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    var networkStatsRect = GetToolbarNetworkStatsCheckboxRect();
-                    if (networkStatsRect.Contains(contentClickPos))
-                    {
-                        ToggleToolbarNetworkStatsSetting();
-                        Invalidate();
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    if (ShowUsageAnalyticsRow)
-                    {
-                        var usageAnalyticsRect = GetUsageAnalyticsCheckboxRect();
-                        if (usageAnalyticsRect.Contains(contentClickPos))
-                        {
-                            ToggleUsageAnalyticsSetting();
-                            Invalidate();
-                            m.Result = IntPtr.Zero;
-                            return;
-                        }
-                    }
-
-                    var captureExclusionRect = GetExcludeOverlaysFromCaptureCheckboxRect();
-                    if (captureExclusionRect.Contains(contentClickPos))
-                    {
-                        ToggleExcludeOverlaysFromCaptureSetting();
-                        Invalidate();
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    var keyBindingsRect = GetKeyBindingsButtonRect();
-                    if (keyBindingsRect.Contains(contentClickPos))
-                    {
-                        OpenKeyBindingsDialog();
-                        Invalidate();
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    var evalDisplayModeRect = GetEvalDisplayModeButtonRect();
-                    if (evalDisplayModeRect.Contains(contentClickPos))
-                    {
-                        CycleEvalDisplayMode();
-                        Invalidate();
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    var hardwareIdRect = GetHardwareIdButtonRect();
-                    if (hardwareIdRect.Contains(contentClickPos))
-                    {
-                        SettingChanged?.Invoke("ShowHardwareId", true);
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    var licenseStatusRect = GetLicenseStatusButtonRect();
-                    if (licenseStatusRect.Contains(contentClickPos))
-                    {
-                        SettingChanged?.Invoke("ShowLicenseStatus", true);
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    var aboutRect = GetAboutButtonRect();
-                    if (aboutRect.Contains(contentClickPos))
-                    {
-                        SettingChanged?.Invoke("ShowAbout", true);
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    var websiteRect = GetWebsiteButtonRect();
-                    if (websiteRect.Contains(contentClickPos))
-                    {
-                        SettingChanged?.Invoke("VisitWebsite", true);
-                        m.Result = IntPtr.Zero;
-                        return;
-                    }
-
-                    if (IsHumanEngineSelected())
-                    {
-                        var humanAdaptiveRect = GetHumanAdaptiveCheckboxRect();
-                        if (humanAdaptiveRect.Contains(contentClickPos))
-                        {
-                            ToggleHumanAdaptive();
-                            Invalidate();
-                            m.Result = IntPtr.Zero;
-                            return;
-                        }
-
-                        var humanProfileRect = GetHumanProfileButtonRect();
-                        if (humanProfileRect.Contains(contentClickPos))
-                        {
-                            CycleHumanPlayProfile();
-                            Invalidate();
-                            m.Result = IntPtr.Zero;
-                            return;
-                        }
-                    }
-
-                    string? slider = GetSliderAt(contentClickPos);
-                    if (slider != null)
-                    {
-                        _isDragging = true;
-                        _draggingSlider = slider;
-                        UpdateSliderValue(slider, x);
-                        Invalidate();
-                    }
-                }
 
                 m.Result = IntPtr.Zero;
                 return;
@@ -2322,6 +1851,7 @@ namespace ChessKit
                 if (_isDragging)
                 {
                     _isDragging = false;
+                    Capture = false;
                     _draggingSlider = null;
                     if (_engineSettingsDirty)
                     {
@@ -2347,7 +1877,6 @@ namespace ChessKit
             {
                 Point screenPoint = GetSignedPointFromLParam(m.LParam);
                 Point clientPoint = PointToClient(screenPoint);
-                Point logicalClientPoint = ScaleToLogical(clientPoint);
                 Point hitTestPoint = GetToolbarHitTestPoint(clientPoint);
 
                 foreach (var button in _buttons)
@@ -2365,13 +1894,14 @@ namespace ChessKit
                 // (WM_MOUSEMOVE only fires over HTCLIENT regions.)
                 if ((!_freeReadMoreHitRect.IsEmpty && _freeReadMoreHitRect.Contains(hitTestPoint)) ||
                     (!_freeChipHitRect.IsEmpty && _freeChipHitRect.Contains(hitTestPoint)) ||
+                    _dotHitRect.Contains(hitTestPoint) ||
                     (!_signalBarsHitRect.IsEmpty && _signalBarsHitRect.Contains(hitTestPoint)))
                 {
                     m.Result = (IntPtr)HTCLIENT;
                     return;
                 }
 
-                if (_isExpanded && logicalClientPoint.Y > 35)
+                if (_isExpanded && ClientRectangle.Contains(clientPoint))
                 {
                     m.Result = (IntPtr)HTCLIENT;
                     return;
@@ -2397,20 +1927,10 @@ namespace ChessKit
             if (!IsExpandedScrollNeeded())
                 return Rectangle.Empty;
 
-            var logicalRect = GetLogicalClientRectangle();
-            int viewportHeight = GetExpandedViewportHeight();
-            if (viewportHeight <= 24)
-                return Rectangle.Empty;
-
-            int rightInset = _dockedContentOffsetX + ExpandedScrollbarRightPad;
-            int x = Math.Max(
-                _dockedContentOffsetX,
-                logicalRect.Width - rightInset - ExpandedScrollbarWidth);
-            return new Rectangle(
-                x,
-                8,
-                ExpandedScrollbarWidth,
-                Math.Max(1, viewportHeight - 16));
+            int height = GetExpandedViewportHeight() - TabHeight - 16;
+            return height <= 0 ? Rectangle.Empty : new Rectangle(
+                ContentWidth - ExpandedScrollbarRightPad - ExpandedScrollbarWidth, TabHeight + 8,
+                ExpandedScrollbarWidth, height);
         }
 
         private Rectangle GetExpandedScrollbarThumbRect()
@@ -2419,8 +1939,8 @@ namespace ChessKit
             if (track == Rectangle.Empty)
                 return Rectangle.Empty;
 
-            int contentHeight = Math.Max(1, GetExpandedContentHeight());
-            int viewportHeight = Math.Max(1, GetExpandedViewportHeight());
+            int contentHeight = Math.Max(1, GetExpandedContentHeight() - TabHeight);
+            int viewportHeight = Math.Max(1, GetExpandedViewportHeight() - TabHeight);
             int maxOffset = GetMaxExpandedScrollOffset();
             int thumbHeight = Math.Max(28, (int)Math.Round(track.Height * (viewportHeight / (double)contentHeight)));
             thumbHeight = Math.Min(track.Height, thumbHeight);
@@ -2475,38 +1995,26 @@ namespace ChessKit
             Invalidate();
         }
 
-        private string? GetSliderAt(Point pos)
-        {
-            if (!_isExpanded) return null;
-
-            for (int i = 0; i < AnalysisSliderRowCount; i++)
-            {
-                if (GetSliderTrackRect(i).Contains(pos))
-                {
-                    return i switch
-                    {
-                        0 => "MaxDepth",
-                        1 => "Threads",
-                        2 => "Arrows",
-                        3 => "CoachLevel",
-                        4 => "CoachMarks",
-                        5 => "Hash",
-                        _ => null
-                    };
-                }
-            }
-
-            if (_eloLimitEnabled && GetEloSliderTrackRect().Contains(pos))
-            {
-                return "MaxElo";
-            }
-
-            return null;
-        }
 
         private void UpdateHoverTooltip(ToolbarButton? button, Point mousePos)
         {
-            string? text = _hoveredAppAction == "autoKey" ? "Set Semi Auto move key" : button?.Tooltip;
+            string? text = _hoveredAppAction switch
+            {
+                "Analysis" or "Overlay" or "Auto Move" or "App" when ContentWidth < 320 => _hoveredAppAction,
+                "Title" => Text,
+                "AutoPromote" => "Select the engine's promotion piece when the menu is recognized",
+                "SpecMode" => "Conservative: 1 branch. Balanced: 2 branches. Aggressive: 3 branches.",
+                "Engine" => GetEngineIndicatorLabel().label,
+                "autoKey" => "Set Semi Auto move key",
+                "autoPointer" => "Travel time applies to each leg of the move",
+                "autoDelay" => "Full Auto only: extra wait based on Coach complexity, within the easy and complex limits",
+                _ when button?.SettingKey == "Settings" => _isExpanded ? "Collapse settings" : "Settings",
+                _ when _coachModeEnabled && button?.SettingKey == "Markers" =>
+                    "Move markers are off while Coach mode is active",
+                _ when button?.Type == ButtonType.Dropdown => (_statusInEngine ? StatusMessage + "\n" : "") +
+                    "Select engine: " + GetEngineIndicatorLabel().label,
+                _ => button?.Tooltip
+            };
             if (string.IsNullOrWhiteSpace(text))
             {
                 _buttonToolTip.Hide(this);
@@ -2594,27 +2102,31 @@ namespace ChessKit
 
         private void UpdateSliderValue(string slider, int mouseX)
         {
-            Rectangle trackRect = slider switch
+            var row = PanelRows().FirstOrDefault(r => r.Key == slider);
+            if (!row.Enabled || row.Kind != SettingKind.Slider) return;
+            var track = SliderTrack(row);
+            float position = Math.Clamp((mouseX - track.Left) / (float)track.Width, 0, 1);
+            if (UpdateDisplaySlider(row, position)) return;
+            if (PlaySlider(row, position)) return;
+            foreach (var spec in TimingSliders)
             {
-                "MaxDepth" => GetSliderTrackRect(0),
-                "Threads" => GetSliderTrackRect(1),
-                "Arrows" => GetSliderTrackRect(2),
-                "CoachLevel" => GetSliderTrackRect(3),
-                "CoachMarks" => GetSliderTrackRect(4),
-                "Hash" => GetSliderTrackRect(5),
-                "MaxElo" => GetEloSliderTrackRect(),
-                _ => Rectangle.Empty
-            };
-
-            if (trackRect == Rectangle.Empty)
-            {
+                if (slider != spec.Label) continue;
+                int value = spec.Min + (int)Math.Round(position * (spec.Max - spec.Min) / spec.Step) * spec.Step;
+                var timing = spec.Row switch
+                {
+                    3 => _autoTiming with { TravelMs = value },
+                    5 => _autoTiming with { EasyMs = Math.Min(value, _autoTiming.ComplexMs) },
+                    6 => _autoTiming with { ComplexMs = Math.Max(value, _autoTiming.EasyMs) },
+                    _ => _autoTiming with { VariationMs = value }
+                };
+                if (timing != _autoTiming)
+                {
+                    _autoTiming = timing;
+                    _engineSettingsDirty = true;
+                    SettingChanged?.Invoke("AutoMoveTiming", _autoTiming);
+                }
                 return;
             }
-
-            int trackX = trackRect.X + 12;
-            int trackWidth = trackRect.Width - 24;
-
-            float position = Math.Max(0, Math.Min(1, (float)(mouseX - trackX) / trackWidth));
 
             switch (slider)
             {
@@ -2696,14 +2208,8 @@ namespace ChessKit
 
                 case "Hash":
                     int oldHash = _hashSize;
-                    float hashPos = position * 6;
-                    if (hashPos < 1) _hashSize = 32;
-                    else if (hashPos < 2) _hashSize = 64;
-                    else if (hashPos < 3) _hashSize = 128;
-                    else if (hashPos < 4) _hashSize = 256;
-                    else if (hashPos < 5) _hashSize = 512;
-                    else _hashSize = 1024;
-                    _hashSize = ClampHashSize(_hashSize);
+                    int levels = (int)Math.Log2(BuildLimits.MaxHashMb / 32);
+                    _hashSize = ClampHashSize(32 << (int)Math.Round(position * levels));
 
                     if (oldHash != _hashSize)
                     {
@@ -2729,15 +2235,15 @@ namespace ChessKit
         {
             base.OnPaint(e);
 
-            if (_backgroundBrush == null || _borderPen == null || _textBrush == null || _hoverBrush == null)
+            if (_backgroundBrush == null || _borderPen == null)
             {
-                e.Graphics.Clear(Color.FromArgb(35, 35, 38));
+                e.Graphics.Clear(StripBack);
                 return;
             }
 
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.HighQuality;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             g.ScaleTransform(_uiScale, _uiScale);
 
             var rect = GetLogicalClientRectangle();
@@ -2764,7 +2270,7 @@ namespace ChessKit
             }
             else
             {
-                using (var path = GetRoundedRectangle(rect, 4))
+                using (var path = GetRoundedRectangle(new Rectangle(0, 0, rect.Width - 1, rect.Height - 1), 8))
                 {
                     g.FillPath(_backgroundBrush, path);
                     g.DrawPath(_borderPen, path);
@@ -2775,22 +2281,9 @@ namespace ChessKit
             if (_isExpanded)
             {
                 var contentState = g.Save();
-                try
-                {
-                    int viewportHeight = Math.Max(0, rect.Height - ExpandedBottomToolbarHeight);
-                    g.SetClip(new Rectangle(0, 0, rect.Width, viewportHeight));
-                    if (_expandedScrollOffset != 0)
-                    {
-                        g.TranslateTransform(0, -_expandedScrollOffset);
-                    }
-                    DrawExpandedContent(g);
-                }
-                finally
-                {
-                    g.Restore(contentState);
-                }
-
-                DrawExpandedScrollbar(g);
+                g.TranslateTransform(_dockedContentOffsetX, 0);
+                DrawSettingsPanel(g);
+                g.Restore(contentState);
             }
 
             // When docked, the form is wider than its visible area to make
@@ -2805,29 +2298,7 @@ namespace ChessKit
             }
             try
             {
-                // Always draw buttons at the bottom of the form
-                int buttonY = rect.Height - 28;
-
-                // Update button positions before drawing
-                foreach (var button in _buttons)
-                {
-                    var oldBounds = button.Bounds;
-                    button.Bounds = new Rectangle(oldBounds.X, buttonY, oldBounds.Width, oldBounds.Height);
-                }
-
-                // Draw buttons
-                foreach (var button in _buttons)
-                {
-                    DrawButton(g, button);
-                }
-
-                // Draw performance metrics only inside the bottom toolbar strip.
-                // Inset the rect width by the offset so the metrics don't
-                // overflow into the right-side concave area.
-                var contentRect = _dockedContentOffsetX != 0
-                    ? new Rectangle(0, 0, rect.Width - _dockedContentOffsetX * 2, rect.Height)
-                    : rect;
-                DrawPerformanceMetrics(g, contentRect);
+                DrawStrip(g, new Rectangle(0, 0, ContentWidth, rect.Height));
             }
             finally
             {
@@ -2835,182 +2306,6 @@ namespace ChessKit
             }
         }
 
-        private void DrawPerformanceMetrics(Graphics g, Rectangle rect)
-        {
-            // Find the rightmost button edge to avoid overlap.
-            int rightmostButtonX = 0;
-            foreach (var button in _buttons)
-            {
-                if (button.Bounds.Right > rightmostButtonX)
-                    rightmostButtonX = button.Bounds.Right;
-            }
-
-            bool showTransientStatus =
-                !string.IsNullOrWhiteSpace(_transientStatusText) &&
-                DateTime.UtcNow <= _transientStatusUntilUtc;
-            // A persistent analysis hint takes the FPS slot whenever there's
-            // something to explain (engine connecting/unavailable/rejected, no
-            // engine selected) and no transient status is currently winning. Both
-            // render in the same blue "alert" style and suppress the dot + free
-            // cluster so the message owns the right area cleanly.
-            bool showAlert = showTransientStatus || !string.IsNullOrWhiteSpace(_analysisStatusHint);
-            string alertText = showTransientStatus ? _transientStatusText : _analysisStatusHint;
-            string fpsText = showAlert ? alertText : BuildMetricsText();
-            string dotText = "\u25CF";
-            int dotGap = ScaleToDevice(8);
-
-            // Measure the actual rendered width of the text at the current
-            // DPI / font size. Without this, the fixed MetricsReservedWidth
-            // (which is in logical/DIP coordinates) gets visually narrower
-            // than the rendered text at high DPI scaling - at 200% DPI the
-            // text "FPS: 30.0" gets clipped to "FPS: 3" or "FPS: 30".
-            SizeF textSize = g.MeasureString(fpsText, _metricsFont);
-            SizeF dotTextSize = g.MeasureString(dotText, _metricsFont);
-            int textWidth = (int)Math.Ceiling(textSize.Width) + ScaleToDevice(4);
-            int dotWidth = (int)Math.Ceiling(dotTextSize.Width) + ScaleToDevice(4);
-            int metricsStartX = rightmostButtonX + 14;
-
-            int stripTop = rect.Height - 30;
-            int stripHeight = 26;
-            int rightEdge = rect.Width - 12;
-
-            // Clear the whole bottom strip from the FPS slot to the right edge
-            // (covers FPS, dot and the engine indicator) without erasing any
-            // expanded-panel cards drawn earlier above the strip.
-            using (var clearBrush = new SolidBrush(Color.FromArgb(245, 35, 35, 38)))
-            {
-                g.FillRectangle(clearBrush, metricsStartX - 5, stripTop,
-                    rect.Width - metricsStartX + 5, stripHeight);
-            }
-
-            if (showAlert)
-            {
-                // An alert (transient "Select an engine first", or the persistent
-                // analysis hint "Connecting to engine…" / "Engine unavailable —
-                // retrying" / "Engine rejected this device") takes over the whole
-                // right area; hide the dot + engine + free cluster while it shows
-                // so no stale hit targets remain.
-                _dotHitRect = Rectangle.Empty;
-                _freeChipHitRect = Rectangle.Empty;
-                _freeReadMoreHitRect = Rectangle.Empty;
-                var msgRect = new Rectangle(metricsStartX, stripTop, Math.Max(1, rightEdge - metricsStartX), stripHeight);
-                using var msgFormat = new StringFormat
-                {
-                    Alignment = StringAlignment.Near,
-                    LineAlignment = StringAlignment.Center,
-                    Trimming = StringTrimming.EllipsisCharacter,
-                    FormatFlags = StringFormatFlags.NoWrap
-                };
-                using var msgBrush = new SolidBrush(Color.FromArgb(92, 164, 255));
-                g.DrawString(fpsText, _metricsFont, msgBrush, msgRect, msgFormat);
-            }
-            else
-            {
-                // Latency text, right after the buttons - colored by the same
-                // tier as the signal bars (gaming-ping style), dim while no
-                // sample has been measured yet.
-                var textRect = new Rectangle(metricsStartX, stripTop, Math.Max(1, textWidth), stripHeight);
-                using (var metricsFormat = new StringFormat
-                {
-                    Alignment = StringAlignment.Near,
-                    LineAlignment = StringAlignment.Center
-                })
-                using (var pingBrush = new SolidBrush(
-                    _lastLatencyMs > 0 ? SignalBarColor(_signalBars) : Color.FromArgb(150, 150, 155)))
-                {
-                    g.DrawString(fpsText, _metricsFont, pingBrush, textRect, metricsFormat);
-                }
-
-                // Connection-status dot, tight against the FPS text.
-                var dotRect = new Rectangle(textRect.Right + dotGap, stripTop, Math.Max(1, dotWidth), stripHeight);
-                using (var dotFormat = new StringFormat
-                {
-                    Alignment = StringAlignment.Near,
-                    LineAlignment = StringAlignment.Center,
-                    Trimming = StringTrimming.None,
-                    FormatFlags = StringFormatFlags.NoClip
-                })
-                using (var dotBrush = new SolidBrush(GetVisionConnectionColor()))
-                {
-                    g.DrawString(dotText, _metricsFont, dotBrush, dotRect, dotFormat);
-                }
-                // Remember the dot's location (inflated for easier hover) so the
-                // mouse handler can show an explanatory tooltip over it.
-                _dotHitRect = Rectangle.Inflate(dotRect, ScaleToDevice(6), ScaleToDevice(3));
-
-                // Current-engine indicator: grouped right after the FPS/dot. The
-                // engine label has PRIORITY over the free cluster - measure what it
-                // actually needs (real font), and tell the cluster not to draw its
-                // (droppable) secondary text past that point so the label is never
-                // ellipsized to "St…".
-                (string engineLabel, Color engineColor) = GetEngineIndicatorLabel();
-                int engineLeft = Math.Max(dotRect.Right + ScaleToDevice(16),
-                                          metricsStartX + ScaleTextWidth(GetMetricsReservedWidth()) + ScaleToDevice(14));
-                int engineLabelWidth = (int)Math.Ceiling(g.MeasureString(engineLabel, _metricsFont).Width) + ScaleToDevice(4);
-                int engineNeededRight = engineLeft + engineLabelWidth + ScaleToDevice(ClusterGapPx);
-
-                // Right-anchored free / connection cluster: [secondary text]
-                // [FREE chip] [signal bars], laid out right-to-left from the strip's
-                // right edge. Returns its leftmost x so the engine slot stops there.
-                // Anchor the cluster just to the right of the engine label
-                // (consistent, scale-aware spacing) rather than pinning it to the
-                // strip's far edge — the latter left a big, window-width-dependent
-                // gap between the engine label and the FREE/status chip.
-                int clusterContentW = MeasureActiveFreeClusterWidth(g);
-                int clusterAnchor = Math.Min(rightEdge, engineNeededRight + ScaleToDevice(ClusterGapPx) + clusterContentW);
-                int clusterRight = DrawFreeConnectionCluster(g, stripTop, stripHeight, clusterAnchor, engineNeededRight);
-
-                // Subtle separator between the FPS/dot and the engine label.
-                using (var sepPen = new Pen(Color.FromArgb(60, 100, 100, 100), 1))
-                {
-                    g.DrawLine(sepPen, engineLeft - 8, stripTop + 2, engineLeft - 8, stripTop + stripHeight - 2);
-                }
-                // The engine label must NEVER paint under/over the free cluster,
-                // even for the one frame after the chip appears or its label
-                // changes (e.g. "FREE" -> "SUSPENDED") before the collapsed width
-                // is recomputed. HARD-CLIP its right edge to just left of the
-                // cluster: in steady state the collapsed width is sized so the
-                // full label fits before the cluster (see GetCollapsedToolbarWidth),
-                // so this clamp is a no-op then; only on the transient overlap frame
-                // does it kick in and ellipsize ("Stockfish (serv…") instead of
-                // bleeding into the chip ("Stockfish (serv]FREE"). The label keeps
-                // priority - the cluster already drops its secondary text first.
-                int engineMaxRight = clusterRight - ScaleToDevice(10);
-                int engineRight = Math.Min(engineLeft + engineLabelWidth, engineMaxRight);
-                // When the bar is width-clamped so narrow that not even a sliver of the
-                // engine label fits before the cluster, DROP the label for this frame
-                // rather than paint it out to the strip's right edge ON TOP of the
-                // signal bars / FREE chip. The old fallback clamped to `rightEdge`,
-                // which produced exactly that overlap (garbled engine name over the
-                // status cluster) whenever the FREE chip widened the cluster on a
-                // small board. The natural collapsed width still reserves room for the
-                // full label (GetCollapsedToolbarWidth), so this only bites when the
-                // user shrinks the bar below that — and the cluster already conveys the
-                // live state.
-                if (engineRight - engineLeft >= ScaleToDevice(6))
-                {
-                    var engineRect = new Rectangle(engineLeft, stripTop, engineRight - engineLeft, stripHeight);
-                    using (var engineFormat = new StringFormat
-                    {
-                        Alignment = StringAlignment.Near,
-                        LineAlignment = StringAlignment.Center,
-                        Trimming = StringTrimming.EllipsisCharacter,
-                        FormatFlags = StringFormatFlags.NoWrap
-                    })
-                    using (var engineBrush = new SolidBrush(engineColor))
-                    {
-                        g.DrawString(engineLabel, _metricsFont, engineBrush, engineRect, engineFormat);
-                    }
-                }
-            }
-
-            // Separator line between buttons and the FPS slot.
-            using (var separatorPen = new Pen(Color.FromArgb(60, 100, 100, 100), 1))
-            {
-                g.DrawLine(separatorPen, metricsStartX - 10, stripTop + 2,
-                    metricsStartX - 10, stripTop + stripHeight - 2);
-            }
-        }
 
         private const int ClusterGapPx = 10;          // gap between cluster items (logical)
         private const int SignalBarsContentWidth = 23; // 5 bars * 3 + 4 gaps * 2 (logical)
@@ -3023,17 +2318,17 @@ namespace ChessKit
         private static string GetFreeChipLabel() =>
             LicenseStatusInfo.ChipLabel(LicenseStatusInfo.Reason);
 
-        // The amber chip's drawn width (device px) at the current DPI. The label can
+        // The amber chip's drawn width (logical units) at the current DPI. The label can
         // be "FREE" or a (wider) inactive-reason word, so measure the CURRENT label
         // with the real font; the reservation then matches the draw exactly.
         private int MeasureFreeChipWidth(Graphics g)
         {
             SizeF chipTextSize = g.MeasureString(GetFreeChipLabel(), _freeChipFont);
-            int chipPadX = ScaleToDevice(7);
+            int chipPadX = 7;
             return (int)Math.Ceiling(chipTextSize.Width) + chipPadX * 2;
         }
 
-        // The server-driven secondary cluster text (device-px width via the real
+        // The server-driven secondary cluster text (logical width via the real
         // link font). Empty when there's nothing to say. Priority of meaning:
         //   - in cooldown      -> "resets in M:SS"   (the live countdown)
         //   - serving + count  -> "N moves left"
@@ -3064,46 +2359,13 @@ namespace ChessKit
         {
             if (string.IsNullOrEmpty(text))
                 return 0;
-            return (int)Math.Ceiling(g.MeasureString(text, _freeLinkFont).Width) + ScaleToDevice(4);
+            return (int)Math.Ceiling(g.MeasureString(text, _freeLinkFont).Width) + 4;
         }
 
-        // Width (device px) to RESERVE for the right-anchored free/connection
-        // cluster: signal bars (everyone) + FREE chip (free) + the WIDEST secondary
-        // text it can show (free). Using the worst-case secondary string keeps the
-        // collapsed width stable as the live text changes (countdown ticking,
-        // moves-left dropping) instead of jittering, while still guaranteeing the
-        // engine label fits beside the cluster at its widest. Measured with the real
-        // fonts at device DPI so it matches the draw. Non-free pays only for bars.
-        private int MeasureFreeClusterWidth(Graphics g)
-        {
-            int gap = ScaleToDevice(ClusterGapPx);
-            int width = ScaleToDevice(SignalBarsContentWidth);
-            if (_isFreeLimited)
-            {
-                width += gap + MeasureFreeChipWidth(g);
-                // Widest secondary string the cluster ever renders.
-                int secondary = MeasureFreeSecondaryWidth(g, "Free limit · Read more");
-                if (secondary > 0)
-                    width += gap + secondary;
-            }
-            return width;
-        }
-
-        // Draws the right-anchored connection signal bars, the amber FREE chip
-        // (free only) and the server-driven secondary text (moves-left / cooldown
-        // countdown / upsell). The secondary text is DROPPED if drawing it would
-        // push the cluster left of engineNeededRight - the engine label has
-        // priority and must never be truncated to fit the cluster. Returns the
-        // leftmost device-x the cluster occupies so the engine label is capped just
-        // left of it. Hit rectangles are stored in content-rect coords.
-        // Like MeasureFreeClusterWidth, but measures the CURRENT secondary text
-        // (usually empty) instead of the worst-case string, so the caller can
-        // anchor the cluster tightly to the right of the engine label rather than
-        // reserving the maximum width (which would re-open the big gap).
         private int MeasureActiveFreeClusterWidth(Graphics g)
         {
-            int gap = ScaleToDevice(ClusterGapPx);
-            int width = ScaleToDevice(SignalBarsContentWidth);
+            int gap = ClusterGapPx;
+            int width = SignalBarsContentWidth;
             if (_isFreeLimited)
                 width += gap + MeasureFreeChipWidth(g);
             int secondaryW = MeasureFreeSecondaryWidth(g, GetFreeSecondaryText());
@@ -3112,21 +2374,21 @@ namespace ChessKit
             return width;
         }
 
-        private int DrawFreeConnectionCluster(Graphics g, int stripTop, int stripHeight, int rightEdge, int engineNeededRight)
+        private void DrawFreeConnectionCluster(Graphics g, int stripTop, int stripHeight, int rightEdge, int engineNeededRight)
         {
             int cursorX = rightEdge;
             int midY = stripTop + stripHeight / 2;
-            int gap = ScaleToDevice(ClusterGapPx);
+            int gap = ClusterGapPx;
 
             // ---- Signal bars (rightmost, shown for everyone) ----
             int barCount = 5;
-            int barWidth = ScaleToDevice(3);
-            int barGap = ScaleToDevice(2);
+            int barWidth = 3;
+            int barGap = 2;
             int barsWidth = barCount * barWidth + (barCount - 1) * barGap;
             int barsRight = cursorX;
             int barsLeft = barsRight - barsWidth;
-            int maxBarHeight = Math.Min(ScaleToDevice(14), stripHeight - ScaleToDevice(6));
-            int minBarHeight = Math.Max(ScaleToDevice(3), maxBarHeight / 4);
+            int maxBarHeight = Math.Min(14, stripHeight - 6);
+            int minBarHeight = Math.Max(3, maxBarHeight / 4);
             int barsBottom = midY + maxBarHeight / 2;
 
             Color activeColor = SignalBarColor(_signalBars);
@@ -3146,7 +2408,7 @@ namespace ChessKit
             // hit rect (handled in WndProc) — inflate for an easy target.
             _signalBarsHitRect = Rectangle.Inflate(
                 new Rectangle(barsLeft, barsBottom - maxBarHeight, barsWidth, maxBarHeight),
-                ScaleToDevice(5), ScaleToDevice(4));
+                5, 4);
             cursorX = barsLeft - gap;
 
             // ---- Amber chip (Free / free-tagged session only) ----
@@ -3155,7 +2417,7 @@ namespace ChessKit
             {
                 string chipText = GetFreeChipLabel();
                 int chipW = MeasureFreeChipWidth(g);
-                int chipH = Math.Min(ScaleToDevice(16), stripHeight - ScaleToDevice(6));
+                int chipH = Math.Min(16, stripHeight - 6);
                 int chipRight = cursorX;
                 int chipLeft = chipRight - chipW;
                 var chipRect = new Rectangle(chipLeft, midY - chipH / 2, chipW, chipH);
@@ -3163,7 +2425,7 @@ namespace ChessKit
                 Color amberFill = Color.FromArgb(46, 244, 166, 78);   // soft amber wash
                 Color amberEdge = Color.FromArgb(170, 244, 166, 78);
                 Color amberText = Color.FromArgb(245, 198, 120);
-                using (var path = GetRoundedRectangle(chipRect, ScaleToDevice(4)))
+                using (var path = GetRoundedRectangle(chipRect, 4))
                 using (var fill = new SolidBrush(amberFill))
                 using (var edge = new Pen(amberEdge, 1f))
                 {
@@ -3180,7 +2442,7 @@ namespace ChessKit
                 {
                     g.DrawString(chipText, _freeChipFont, chipBrush, chipRect, chipFmt);
                 }
-                _freeChipHitRect = Rectangle.Inflate(chipRect, ScaleToDevice(3), ScaleToDevice(3));
+                _freeChipHitRect = Rectangle.Inflate(chipRect, 3, 3);
                 cursorX = chipLeft - gap;
             }
             else
@@ -3216,7 +2478,7 @@ namespace ChessKit
                     if (_hoveredFreeReadMore)
                     {
                         SizeF measured = g.MeasureString(secondaryText, _freeLinkFont);
-                        int underlineY = midY + (int)Math.Ceiling(measured.Height / 2) - ScaleToDevice(1);
+                        int underlineY = midY + (int)Math.Ceiling(measured.Height / 2) - 1;
                         using var underline = new Pen(linkColor, 1f);
                         g.DrawLine(underline, linkLeft, underlineY, linkLeft + (int)measured.Width, underlineY);
                     }
@@ -3225,15 +2487,13 @@ namespace ChessKit
                 // upsell reason; the countdown / moves text is informational.
                 _freeReadMoreHitRect = string.IsNullOrEmpty(_freeReason)
                     ? Rectangle.Empty
-                    : Rectangle.Inflate(linkRect, ScaleToDevice(4), ScaleToDevice(2));
+                    : Rectangle.Inflate(linkRect, 4, 2);
                 cursorX = linkLeft - gap;
             }
             else
             {
                 _freeReadMoreHitRect = Rectangle.Empty;
             }
-
-            return cursorX;
         }
 
         // 0..4 (or -1 = unknown) signal level -> bar colour. Green when strong,
@@ -3242,7 +2502,7 @@ namespace ChessKit
         {
             return bars switch
             {
-                >= 4 => Color.FromArgb(64, 220, 112),    // strong (matches connected dot)
+                >= 4 => Color.FromArgb(108, 222, 186),    // strong (matches connected dot)
                 3 => Color.FromArgb(240, 200, 90),       // good
                 2 => Color.FromArgb(255, 142, 66),       // fair
                 1 => Color.FromArgb(250, 108, 64),       // weak
@@ -3253,22 +2513,24 @@ namespace ChessKit
 
         // Current engine label + colour for the toolbar indicator: amber when
         // nothing is selected, blue for a server engine, green for a local one.
-        // Drawn in its own slot at the far right of the bottom strip.
         private (string label, Color color) GetEngineIndicatorLabel()
         {
             var cur = _engineManager?.CurrentEngine;
             if (cur == null)
-                return ("No engine selected", Color.FromArgb(255, 170, 70));        // amber warning
-            if (cur.Source == EngineSource.Remote)
-                return (cur.DisplayName, Color.FromArgb(92, 164, 255));             // blue = server ("... (server)")
-            return (cur.DisplayName + "  · local", Color.FromArgb(150, 210, 160));  // green = local
+                return ("Select engine", Color.FromArgb(255, 190, 96));
+            bool remote = cur.Source == EngineSource.Remote;
+            var name = cur.DisplayName;
+            if (remote && name.EndsWith(" (server)", StringComparison.OrdinalIgnoreCase))
+                name = name[..^9];
+            return remote ? (name + "  \u00b7 Server", Color.FromArgb(132, 196, 255))
+                          : (name + "  \u00b7 Local", StripMint);
         }
 
         private Color GetVisionConnectionColor()
         {
             return _visionConnectionState switch
             {
-                BoardVisionConnectionState.Connected => Color.FromArgb(64, 220, 112),
+                BoardVisionConnectionState.Connected => Color.FromArgb(108, 222, 186),
                 BoardVisionConnectionState.Connecting => Color.FromArgb(255, 205, 72),
                 BoardVisionConnectionState.HttpFallback => Color.FromArgb(92, 164, 255),
                 BoardVisionConnectionState.Cooldown => Color.FromArgb(255, 142, 66),
@@ -3280,42 +2542,19 @@ namespace ChessKit
         // latency (gaming-style ping), colored by the same tier as the signal
         // bars. FPS moved to the debug HUD - a capture/upload rate means little
         // to users, while "how fast do my arrows come back" is exactly this ms.
+        private string PingText() => _lastLatencyMs > 0 ? $"{_lastLatencyMs} ms" : "-- ms";
+
         private string BuildMetricsText()
         {
-            string ping = _lastLatencyMs > 0 ? $"{_lastLatencyMs} ms" : "-- ms";
-            if (!_toolbarNetworkStatsEnabled)
-                return ping;
+            if (!_toolbarNetworkStatsEnabled) return "";
+            string ping = PingText();
 
             string transport = string.IsNullOrWhiteSpace(_networkMetrics.Transport)
                 ? "none"
                 : _networkMetrics.Transport;
-            return $"{ping} | {transport} | {_networkMetrics.KilobytesPerSecond:F2} KB/s | avg {_networkMetrics.AveragePacketKilobytes:F2} KB";
+            return $"{ping}    {transport}    {_networkMetrics.KilobytesPerSecond:F2} KB/s    avg {_networkMetrics.AveragePacketKilobytes:F2} KB";
         }
 
-        // Width reserved for the FPS slot in the bottom toolbar strip. This
-        // must match between the layout calculation (GetCollapsedToolbarWidth)
-        // and the actual draw call so the slot doesn't get clamped over the
-        // buttons in collapsed mode.
-        //
-        // Bumped from 110 to 160 because at 200% DPI scaling on high-res
-        // monitors, "FPS: 30.0" was getting clipped to "FPS: 3". The actual
-        // draw path also auto-measures the text width as a safety net, but
-        // this larger reservation ensures the toolbar's collapsed width is
-        // wide enough to hold the slot in the first place.
-        // Trimmed from 260: the FPS text ("FPS: 36.7") is short, and the engine
-        // indicator now follows it. The draw path auto-measures the text and
-        // draws it unclamped, so this only sizes the FPS slot before the engine
-        // separator; a too-large value just opens a gap between FPS and engine.
-        private const int MetricsReservedWidth = 130;
-        private const int DebugMetricsReservedWidth = 560;
-
-        private int GetMetricsReservedWidth() => _toolbarNetworkStatsEnabled ? DebugMetricsReservedWidth : MetricsReservedWidth;
-
-        // Creates an offscreen Graphics whose DPI MATCHES the live paint surface, so
-        // text measured here (for layout reservation) equals what OnPaint actually
-        // renders. A default Bitmap Graphics is 96 DPI and would under-measure
-        // point-size fonts at high DPI - the old root cause of the engine name being
-        // clamped to "St…" at 175/200%. Caller disposes both.
         private Graphics CreateMeasureGraphics(out Bitmap bmp)
         {
             int dpi = 96;
@@ -3323,326 +2562,11 @@ namespace ChessKit
             bmp = new Bitmap(1, 1);
             bmp.SetResolution(dpi, dpi);
             var g = Graphics.FromImage(bmp);
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             return g;
         }
 
-        // The collapsed toolbar width is MEASUREMENT-DRIVEN with the engine name as a
-        // first-class citizen: buttons + FPS slot + the actual rendered engine label
-        // + the free/connection cluster, all measured with their real fonts at the
-        // device DPI. Because _uiScale == 1, ScaleToDevice is identity and these
-        // device-px measurements feed Size = ScaleToDevice(GetCollapsedToolbarWidth())
-        // without double-scaling. Reserving the engine label's true width here is
-        // what guarantees it never has to ellipsize in the collapsed bar at any DPI;
-        // when the bar is later width-clamped to a small board the DRAW drops the
-        // cluster's secondary text first (engine label keeps priority).
-        private int GetCollapsedToolbarWidth()
-        {
-            int rightmostButtonX = 0;
-            foreach (var button in _buttons)
-            {
-                if (button.Bounds.Right > rightmostButtonX)
-                    rightmostButtonX = button.Bounds.Right;
-            }
 
-            const int separatorPad = 14;
-            const int trailingPad = 12;
-            const int engineGap = 14;
-            const int enginePad = 8;     // breathing room after the engine label
-            int clusterGap = ScaleToDevice(ClusterGapPx);
-
-            int fpsSlot = ScaleTextWidth(GetMetricsReservedWidth());
-
-            int engineLabelWidth;
-            int clusterWidth;
-            Bitmap? bmp = null;
-            Graphics? g = null;
-            try
-            {
-                g = CreateMeasureGraphics(out bmp);
-                (string engineLabel, _) = GetEngineIndicatorLabel();
-                engineLabelWidth = (int)Math.Ceiling(g.MeasureString(engineLabel, _metricsFont).Width) + ScaleToDevice(4);
-                clusterWidth = MeasureActiveFreeClusterWidth(g);
-            }
-            catch
-            {
-                // Conservative fallbacks (device px) if measurement fails.
-                engineLabelWidth = ScaleTextWidth(210);
-                clusterWidth = ScaleToDevice(SignalBarsContentWidth) + (_isFreeLimited ? ScaleTextWidth(190) : 0);
-            }
-            finally
-            {
-                g?.Dispose();
-                bmp?.Dispose();
-            }
-
-            // Scale the gap/pad constants by the text DPI factor (identity at 100%,
-            // ~1.75x at 175%). They were raw logical px while the text widths beside
-            // them are DPI-scaled, so at high DPI the gaps were too small and the
-            // right-side cluster overlapped the engine label.
-            return rightmostButtonX + ScaleTextWidth(separatorPad) + fpsSlot
-                + ScaleTextWidth(engineGap) + engineLabelWidth + ScaleTextWidth(enginePad)
-                + clusterGap + clusterWidth + ScaleTextWidth(trailingPad);
-        }
-
-        private void DrawButton(Graphics g, ToolbarButton button)
-        {
-            var rect = button.Bounds;
-
-            if (_hoveredButton == button)
-            {
-                using (var path = GetRoundedRectangle(rect, 3))
-                {
-                    g.FillPath(_hoverBrush, path);
-                }
-            }
-
-            // Draw active state for toggle buttons
-            if (button.Type == ButtonType.Toggle && button.IsActive)
-            {
-                using (var activeBrush = new SolidBrush(Color.FromArgb(60, 100, 200, 100)))
-                using (var path = GetRoundedRectangle(rect, 3))
-                {
-                    g.FillPath(activeBrush, path);
-                }
-            }
-
-            using var textFormat = new StringFormat
-            {
-                Alignment = StringAlignment.Center,
-                LineAlignment = StringAlignment.Center
-            };
-
-            // Simplified styling for W/B/W+B buttons
-            if (button.IsWhiteButton || button.IsBlackButton || string.Equals(button.Text, "W+B", StringComparison.Ordinal))
-            {
-                if (button.IsActive)
-                {
-                    // Active state - green background with white text
-                    using (var bgBrush = new SolidBrush(Color.FromArgb(50, 200, 50)))
-                    using (var path = GetRoundedRectangle(new Rectangle(rect.X + 1, rect.Y + 1, rect.Width - 2, rect.Height - 2), 3))
-                    {
-                        g.FillPath(bgBrush, path);
-                    }
-
-                    using (var textBrush = new SolidBrush(Color.White))
-                    using (var boldFont = new Font(_buttonFont.FontFamily, _buttonFont.Size + 1, FontStyle.Bold))
-                    {
-                        g.DrawString(button.Text, boldFont, textBrush, rect, textFormat);
-                    }
-                }
-                else
-                {
-                    // Inactive state - normal appearance
-                    using (var textBrush = new SolidBrush(Color.FromArgb(200, 200, 200)))
-                    using (var normalFont = new Font(_buttonFont.FontFamily, _buttonFont.Size, FontStyle.Regular))
-                    {
-                        g.DrawString(button.Text, normalFont, textBrush, rect, textFormat);
-                    }
-                }
-            }
-            else if (button.IconPaths != null)
-            {
-                // Icon button: render the SVG path. Active toggles get a
-                // brighter color; inactive uses the standard label grey.
-                string[] paths = (button.IsActive && button.IconActivePaths != null)
-                    ? button.IconActivePaths
-                    : button.IconPaths;
-                Color iconColor = button.IsActive
-                    ? Color.FromArgb(255, 255, 255)
-                    : Color.FromArgb(200, 200, 200);
-                try
-                {
-                    IconRenderer.Draw(g, paths, rect, iconColor, Dpi.Factor(this));
-                }
-                catch
-                {
-                    // Belt-and-suspenders: never let an icon issue break
-                    // the toolbar paint. Empty button is preferable to
-                    // a black rectangle covering the whole toolbar.
-                }
-            }
-            else
-            {
-                g.DrawString(button.Text, _buttonFont, _textBrush, rect, textFormat);
-            }
-        }
-
-        private void DrawExpandedContent(Graphics g)
-        {
-            var analysisRect = GetAnalysisSectionRect();
-            var speculativeRect = GetSpeculativeSectionRect();
-            var appRect = GetAppSectionRect();
-
-            using (var panelBrush = new SolidBrush(Color.FromArgb(255, 24, 24, 27)))
-            {
-                // When docked, the form is wider than the visible toolbar
-                // by 2*_dockedContentOffsetX (concave-overflow zones). The
-                // expanded panel must respect the visible area, not paint
-                // across the overflow which is supposed to be transparent.
-                int panelLeft = _dockedContentOffsetX;
-                var logicalRect = GetLogicalClientRectangle();
-                int panelWidth = logicalRect.Width - _dockedContentOffsetX * 2;
-                g.FillRectangle(panelBrush, new Rectangle(panelLeft, 0, panelWidth, GetExpandedContentHeight()));
-            }
-
-            DrawSectionCard(g, analysisRect, "Engine Analysis");
-            DrawSectionCard(g, speculativeRect, "Speculative Analysis");
-            DrawSectionCard(g, appRect, "App Settings");
-            DrawSectionCard(g, GetAutoMoveSectionRect(), "Auto Move");
-            DrawAutoMoveSettings(g);
-
-            int x = analysisRect.X + ExpandedCardPadding;
-            int y = analysisRect.Y + ExpandedHeaderTop;
-            int lineHeight = ExpandedRowHeight;
-
-            DrawSlider(g, x, y, "Depth", GetInfiniteAnalysis() ? InfiniteDepthSliderValue : GetMaxDepth(), 0, GetDepthSliderMaximum());
-            y += lineHeight;
-
-            DrawSlider(g, x, y, "Threads", GetEngineThreads(), 1, BuildLimits.MaxThreads);
-            y += lineHeight;
-
-            string moveCountLabel = _moveDisplayMode switch
-            {
-                MoveDisplayMode.Pixels => "Pixels / Lines",
-                MoveDisplayMode.None => "Moves / Lines",
-                _ => "Arrows / Lines"
-            };
-            DrawSlider(g, x, y, moveCountLabel, GetArrowCount(), 1, BuildLimits.MaxLines, !_coachModeEnabled);
-            y += lineHeight;
-
-            DrawSlider(g, x, y, "Coach Level", GetCoachLevel(), 1, 10, _coachModeEnabled);
-            y += lineHeight;
-
-            DrawSlider(g, x, y, "Coach Marks", GetCoachMarkCount(), 1, 3, _coachModeEnabled);
-            DrawCoachCardToggle(g, x, y, _coachModeEnabled);
-            y += lineHeight;
-
-            DrawSlider(g, x, y, "Hash (MB)", GetHashSize(), 32, BuildLimits.MaxHashMb);
-            y += lineHeight;
-
-            // === Max ELO row (40px row) ===
-            // Section break before the Max ELO row.
-            y += SliderToEloGap;
-
-            // Layout intent: "Max ELO" label is in the SAME column as the slider
-            // labels above (Depth, Hash, etc.) so the rows visually
-            // align. The checkbox is placed AFTER the label text, not before
-            // it. This keeps the label column tidy and the checkbox is still
-            // immediately associated with the row's setting.
-            using (var rowFmt = new StringFormat
-            {
-                Alignment = StringAlignment.Near,
-                LineAlignment = StringAlignment.Center,
-            })
-            using (var checkboxPen = new Pen(Color.FromArgb(160, 160, 160), 1))
-            using (var mutedBrush = new SolidBrush(Color.FromArgb(140, 140, 140)))
-            {
-                // 1. Label drawn rect-centered so its visual center is on the
-                // row midline, and at the same X as the slider labels above.
-                var eloLabelRect = new Rectangle(x, y, SliderLabelWidth, lineHeight);
-                g.DrawString("Max ELO", _labelFont, _textBrush, eloLabelRect, rowFmt);
-
-                // 2. Checkbox sits right after the label text. We compute its
-                // position from the rendered label width so any future label
-                // change (translation, rename) doesn't break alignment.
-                var checkboxRect = GetEloCheckboxRect();
-                g.DrawRectangle(checkboxPen, checkboxRect);
-
-                if (_eloLimitEnabled)
-                {
-                    DrawCheckboxCheckmark(g, checkboxRect, Color.FromArgb(100, 200, 100));
-
-                    // Slider track + thumb + value drawn inline so we keep full
-                    // control over vertical positioning of every element in the row.
-                    int trackX = x + SliderLabelWidth;
-                    int trackWidth = SliderTrackWidth;
-                    int trackY = y + 20;
-
-                    using (var trackPen = new Pen(Color.FromArgb(80, 150, 150, 150), 2))
-                    {
-                        g.DrawLine(trackPen, trackX, trackY, trackX + trackWidth, trackY);
-                    }
-
-                    float position = (float)(_maxEloRating - 800) / 2200f;
-                    int thumbX = trackX + (int)(position * trackWidth);
-
-                    Color thumbColor = (_isDragging && _draggingSlider == "MaxElo")
-                        ? Color.FromArgb(250, 150, 200, 250)
-                        : Color.FromArgb(200, 100, 150, 250);
-
-                    using (var thumbBrush = new SolidBrush(thumbColor))
-                    {
-                        g.FillEllipse(thumbBrush, thumbX - 7, trackY - 7, 14, 14);
-                    }
-
-                    var valueRect = new Rectangle(
-                        trackX + trackWidth + 10, y, SliderValueWidth, lineHeight);
-                    using var valueFmt = new StringFormat
-                    {
-                        Alignment = StringAlignment.Far,
-                        LineAlignment = StringAlignment.Center
-                    };
-                    g.DrawString(_maxEloRating.ToString(), _labelFont, _textBrush, valueRect, valueFmt);
-                }
-                else
-                {
-                    // "Disabled" placeholder sits IMMEDIATELY AFTER the checkbox
-                    // (with a small gap), not in the slider's value column.
-                    // The previous placement was too far right - and because the
-                    // value column is only SliderValueWidth (54px) wide while
-                    // "Disabled" renders ~60-65px, GDI+ was wrapping per-char and
-                    // only the first wrapped line ("Dis") fit vertically.
-                    var checkboxRectLocal = GetEloCheckboxRect();
-                    int disabledX = checkboxRectLocal.Right + 10;
-                    var disabledRect = new Rectangle(
-                        disabledX, y, 200, lineHeight);
-                    using var disabledFmt = new StringFormat
-                    {
-                        Alignment = StringAlignment.Near,
-                        LineAlignment = StringAlignment.Center,
-                        FormatFlags = StringFormatFlags.NoWrap,
-                    };
-                    g.DrawString("Disabled", _labelFont, mutedBrush, disabledRect, disabledFmt);
-                }
-            }
-
-            y += lineHeight;     // advance one full row, no extra gap
-
-            // === Engine row (40px) ===
-            // Label and value share the same row vertical midline.
-            if (_engineManager != null && _engineManager.CurrentEngine != null)
-            {
-                using var valueBrush = new SolidBrush(Color.FromArgb(240, 240, 240));
-                using var rowFmt = new StringFormat
-                {
-                    Alignment = StringAlignment.Near,
-                    LineAlignment = StringAlignment.Center,
-                    Trimming = StringTrimming.EllipsisCharacter,
-                    FormatFlags = StringFormatFlags.NoWrap
-                };
-
-                var labelRect = new Rectangle(x, y, SliderLabelWidth, lineHeight);
-                g.DrawString("Engine", _labelFont, _textBrush, labelRect, rowFmt);
-
-                // Engine name occupies the slider+value width so long names get
-                // ellipsized cleanly instead of trampling the next column.
-                var engineValueRect = new Rectangle(
-                    x + SliderLabelWidth, y,
-                    SliderTrackWidth + SliderValueWidth + 10, lineHeight);
-                g.DrawString(_engineManager.CurrentEngine.DisplayName, _labelFont, valueBrush, engineValueRect, rowFmt);
-            }
-
-            y += lineHeight + 12;   // gap before the Human Engine sub-card
-
-            if (IsHumanEngineSelected())
-            {
-                DrawHumanEngineSection(g);
-            }
-
-            DrawSpeculativeSection(g, speculativeRect.X + 18, speculativeRect.Y + 50, speculativeRect.Width - 36);
-            DrawAppSettingsSection(g, appRect.X + 18, appRect.Y + 50, appRect.Width - 36);
-        }
 
         private void DrawExpandedScrollbar(Graphics g)
         {
@@ -3670,508 +2594,6 @@ namespace ChessKit
             }
         }
 
-        private void DrawHumanEngineSection(Graphics g)
-        {
-            using var mutedBrush = new SolidBrush(Color.FromArgb(140, 140, 140));
-            using var checkboxPen = new Pen(Color.FromArgb(160, 160, 160), 1);
-            using var buttonBrush = new SolidBrush(Color.FromArgb(55, 55, 58));
-            using var buttonBorderPen = new Pen(Color.FromArgb(95, 95, 100), 1);
-            using var titleBrush = new SolidBrush(Color.FromArgb(245, 245, 245));
-            using var titleFont = new Font(_buttonFont.FontFamily, _buttonFont.Size, FontStyle.Bold);
-            using var sectionFill = new SolidBrush(Color.FromArgb(110, 31, 31, 34));
-            using var sectionBorder = new Pen(Color.FromArgb(85, 88, 90, 96), 1);
-            using var rowFmt = new StringFormat
-            {
-                Alignment = StringAlignment.Near,
-                LineAlignment = StringAlignment.Center,
-            };
-            using var centerFmt = new StringFormat
-            {
-                Alignment = StringAlignment.Center,
-                LineAlignment = StringAlignment.Center
-            };
-
-            var humanRect = GetHumanSectionRect();
-            using (var path = GetRoundedRectangle(humanRect, 8))
-            {
-                g.FillPath(sectionFill, path);
-                g.DrawPath(sectionBorder, path);
-            }
-
-            // Title sits flush with card padding so it reads as the section header.
-            int titleX = humanRect.X + LowerCardLeftPad;
-            int contentRight = humanRect.Right - LowerCardRightPad;
-            int titleWidth = contentRight - titleX;
-            var titleRect = new Rectangle(titleX, humanRect.Y, titleWidth, LowerCardHeaderHeight);
-            g.DrawString("Human Engine", titleFont, titleBrush, titleRect, rowFmt);
-
-            // Content rows are INDENTED inside the card so they read as items
-            // belonging to the section, not stuck to the section's left edge.
-            int contentX = titleX + HumanContentIndent;
-            int contentWidth = contentRight - contentX;
-
-            // --- Adaptive row (40px) ---
-            int adaptiveRowTop = humanRect.Y + LowerCardHeaderHeight;
-            var adaptiveRect = GetHumanAdaptiveCheckboxRect();
-            g.DrawRectangle(checkboxPen, adaptiveRect);
-            if (_humanAdaptiveEnabled)
-            {
-                DrawCheckboxCheckmark(g, adaptiveRect, Color.FromArgb(100, 200, 100));
-            }
-            var adaptiveLabelRect = new Rectangle(
-                adaptiveRect.Right + 10, adaptiveRowTop,
-                contentRight - (adaptiveRect.Right + 10), 40);
-            g.DrawString("Adaptive human mode", _labelFont, _textBrush, adaptiveLabelRect, rowFmt);
-
-            // --- Profile row (40px): label + button immediately after ---
-            int profileRowTop = adaptiveRowTop + 40;
-            var profileLabelRect = new Rectangle(contentX, profileRowTop, contentWidth, 40);
-            g.DrawString("Play Profile", _labelFont, _textBrush, profileLabelRect, rowFmt);
-
-            var buttonRect = GetHumanProfileButtonRect();
-            using (var path = GetRoundedRectangle(buttonRect, 4))
-            {
-                g.FillPath(buttonBrush, path);
-                g.DrawPath(buttonBorderPen, path);
-            }
-            g.DrawString(_humanPlayProfile.ToString(), _labelFont, _textBrush, buttonRect, centerFmt);
-
-            // --- Note row: small text, vertically centered in remaining space ---
-            using var smallFont = new Font(_labelFont.FontFamily,
-                Math.Max(8.5f, _labelFont.Size - 0.7f), FontStyle.Regular);
-            int noteTop = profileRowTop + 40;
-            int noteHeight = humanRect.Bottom - noteTop - 8;   // 8px breathing room
-            var noteRect = new Rectangle(contentX, noteTop, contentWidth, noteHeight);
-            using var noteFmt = new StringFormat
-            {
-                Alignment = StringAlignment.Near,
-                LineAlignment = StringAlignment.Center,
-            };
-            g.DrawString("Only applies to HumanUciEngine", smallFont, mutedBrush, noteRect, noteFmt);
-        }
-
-        private void DrawSpeculativeSection(Graphics g, int x, int y, int width)
-        {
-            using var mutedBrush = new SolidBrush(Color.FromArgb(150, 150, 150));
-            using var outlinePen = new Pen(Color.FromArgb(160, 160, 160), 1);
-            using var buttonBrush = new SolidBrush(Color.FromArgb(55, 55, 58));
-            using var buttonBorderPen = new Pen(Color.FromArgb(95, 95, 100), 1);
-            using var rowFmt = new StringFormat
-            {
-                Alignment = StringAlignment.Near,
-                LineAlignment = StringAlignment.Center,
-            };
-            using var centerFmt = new StringFormat
-            {
-                Alignment = StringAlignment.Center,
-                LineAlignment = StringAlignment.Center
-            };
-
-            // Content rows are INDENTED inside the card (relative to the section
-            // title, which was drawn at x by the parent DrawSectionCard call) so
-            // they read as items belonging to the section rather than sitting
-            // flush against the section's left edge.
-            int contentX = x + SpeculativeContentIndent;
-            int contentWidth = width - SpeculativeContentIndent;
-
-            // --- Enable row (40px) ---
-            var checkboxRect = GetSpeculativeCheckboxRect(x, y);
-            g.DrawRectangle(outlinePen, checkboxRect);
-            if (_speculativeAnalysisEnabled)
-            {
-                DrawCheckboxCheckmark(g, checkboxRect, Color.FromArgb(100, 200, 100));
-            }
-            var enableLabelRect = new Rectangle(
-                checkboxRect.Right + 10, y,
-                contentWidth - (checkboxRect.Right - contentX) - 10, 40);
-            g.DrawString("Enable background pre-cache during opponent turn",
-                _labelFont, _textBrush, enableLabelRect, rowFmt);
-
-            // --- Mode row (40px): label + button immediately after ---
-            int modeRowTop = y + 40;
-            var modeLabelRect = new Rectangle(contentX, modeRowTop, contentWidth, 40);
-            g.DrawString("Mode", _labelFont, _textBrush, modeLabelRect, rowFmt);
-
-            var modeButtonRect = GetSpeculativeModeButtonRect(x, y);
-            using (var path = GetRoundedRectangle(modeButtonRect, 4))
-            {
-                g.FillPath(buttonBrush, path);
-                g.DrawPath(buttonBorderPen, path);
-            }
-            g.DrawString(_speculativeAnalysisMode.ToString(),
-                _labelFont, _textBrush, modeButtonRect, centerFmt);
-
-            // --- Blitz row (40px): auto low-latency mode for rapid live boards ---
-            int blitzRowTop = modeRowTop + 40;
-            var blitzLabelRect = new Rectangle(contentX, blitzRowTop, contentWidth, 40);
-            g.DrawString("Blitz Mode", _labelFont, _textBrush, blitzLabelRect, rowFmt);
-
-            var blitzButtonRect = GetBlitzModeButtonRect(x, y);
-            using (var path = GetRoundedRectangle(blitzButtonRect, 4))
-            {
-                g.FillPath(buttonBrush, path);
-                g.DrawPath(buttonBorderPen, path);
-            }
-            g.DrawString(_blitzMode.ToString(),
-                _labelFont, _textBrush, blitzButtonRect, centerFmt);
-
-            // --- Bullet profile row (40px, Licensed only): trades depth for
-            // MultiPV breadth so the reply cache covers ~10 opponent moves and
-            // arrows serve instantly on cache hits during bullet games. Hidden
-            // for Free (its prefetch cache is force-off, so the profile would
-            // only lower depth). ---
-            int noteTop = blitzRowTop + 40;
-            if (ShowBulletProfileRow)
-            {
-                var bulletCheckboxRect = GetBulletProfileCheckboxRect(x, y);
-                g.DrawRectangle(outlinePen, bulletCheckboxRect);
-                if (_bulletProfileEnabled)
-                {
-                    DrawCheckboxCheckmark(g, bulletCheckboxRect, Color.FromArgb(100, 200, 100));
-                }
-                var bulletLabelRect = new Rectangle(
-                    bulletCheckboxRect.Right + 10, blitzRowTop + 40,
-                    contentWidth - (bulletCheckboxRect.Right - contentX) - 10, 40);
-                g.DrawString("Bullet profile (fast arrows)",
-                    _labelFont, _textBrush, bulletLabelRect, rowFmt);
-                noteTop += 40;
-            }
-
-            // --- Note row: small text, vertically centered in remaining space ---
-            string noteText = _speculativeAnalysisMode switch
-            {
-                SpeculativeAnalysisMode.Conservative => "Top 1 branch, minimal background work",
-                SpeculativeAnalysisMode.Balanced => "Top 2 branches, recommended default",
-                _ => "Top 3 branches, more aggressive pre-caching"
-            };
-            string blitzNoteText = _blitzMode switch
-            {
-                BlitzModeSetting.Auto => "Auto enables low-latency live-board handling during rapid move bursts",
-                BlitzModeSetting.On => "Always use low-latency live-board confirmation and arrow refresh",
-                _ => "Use conservative live-board confirmation and arrow refresh"
-            };
-            using var smallFont = new Font(_labelFont.FontFamily,
-                Math.Max(8.5f, _labelFont.Size - 0.7f), FontStyle.Regular);
-            var speculativeRect = GetSpeculativeSectionRect();
-            int noteHeight = speculativeRect.Bottom - noteTop - 8;
-            var noteRect = new Rectangle(contentX, noteTop, contentWidth, noteHeight);
-            using var noteFmt = new StringFormat
-            {
-                Alignment = StringAlignment.Near,
-                LineAlignment = StringAlignment.Center,
-                Trimming = StringTrimming.Word,
-            };
-            g.DrawString($"{noteText}\n{blitzNoteText}", smallFont, mutedBrush, noteRect, noteFmt);
-        }
-
-        private void DrawAppSettingsSection(Graphics g, int x, int y, int width)
-        {
-            using var mutedBrush = new SolidBrush(Color.FromArgb(150, 150, 150));
-            using var outlinePen = new Pen(Color.FromArgb(160, 160, 160), 1);
-            using var buttonBorderPen = new Pen(Color.FromArgb(95, 95, 100), 1);
-            using var rowFmt = new StringFormat
-            {
-                Alignment = StringAlignment.Near,
-                LineAlignment = StringAlignment.Center,
-            };
-            using var centerFmt = new StringFormat
-            {
-                Alignment = StringAlignment.Center,
-                LineAlignment = StringAlignment.Center,
-                FormatFlags = StringFormatFlags.NoWrap,
-                Trimming = StringTrimming.EllipsisCharacter
-            };
-
-            int contentX = x + SpeculativeContentIndent;
-            int contentWidth = width - SpeculativeContentIndent;
-
-            var taskbarRect = GetTaskbarIconCheckboxRect();
-            g.DrawRectangle(outlinePen, taskbarRect);
-            if (_showTaskbarIcon)
-            {
-                DrawCheckboxCheckmark(g, taskbarRect, Color.FromArgb(100, 200, 100));
-            }
-
-            var taskbarLabelRect = new Rectangle(taskbarRect.Right + 10, y, contentWidth - 10, 40);
-            g.DrawString("Show system tray icon on launch", _labelFont, _textBrush, taskbarLabelRect, rowFmt);
-
-            // --- Taskbar window row (40px, Licensed only): the minimized
-            // taskbar access window. Hidden for Free, where the window is a
-            // mandatory affordance; every row below shifts down with it. ---
-            if (ShowTaskbarWindowRow)
-            {
-                var taskbarWindowRect = GetShowTaskbarWindowCheckboxRect();
-                g.DrawRectangle(outlinePen, taskbarWindowRect);
-                if (_showTaskbarWindow)
-                {
-                    DrawCheckboxCheckmark(g, taskbarWindowRect, Color.FromArgb(100, 200, 100));
-                }
-
-                var taskbarWindowLabelRect = new Rectangle(taskbarWindowRect.Right + 10, y + 40, contentWidth - 10, 40);
-                g.DrawString("Show taskbar window", _labelFont, _textBrush, taskbarWindowLabelRect, rowFmt);
-            }
-
-            var toolbarVisibleRect = GetSettingsToolbarVisibilityCheckboxRect();
-            g.DrawRectangle(outlinePen, toolbarVisibleRect);
-            if (!_settingsToolbarHidden)
-            {
-                DrawCheckboxCheckmark(g, toolbarVisibleRect, Color.FromArgb(100, 200, 100));
-            }
-
-            var toolbarVisibleLabelRect = new Rectangle(toolbarVisibleRect.Right + 10, y + 40 + TaskbarWindowRowShift, contentWidth - 10, 40);
-            g.DrawString("Keep settings bar visible", _labelFont, _textBrush, toolbarVisibleLabelRect, rowFmt);
-
-            var networkStatsRect = GetToolbarNetworkStatsCheckboxRect();
-            g.DrawRectangle(outlinePen, networkStatsRect);
-            if (_toolbarNetworkStatsEnabled)
-            {
-                DrawCheckboxCheckmark(g, networkStatsRect, Color.FromArgb(100, 200, 100));
-            }
-
-            var networkStatsLabelRect = new Rectangle(networkStatsRect.Right + 10, y + 80 + TaskbarWindowRowShift, contentWidth - 10, 40);
-            g.DrawString("Show network stats beside ping", _labelFont, _textBrush, networkStatsLabelRect, rowFmt);
-
-            if (ShowUsageAnalyticsRow)
-            {
-                var usageAnalyticsRect = GetUsageAnalyticsCheckboxRect();
-                g.DrawRectangle(outlinePen, usageAnalyticsRect);
-                if (_usageAnalyticsConsent == UsageAnalyticsConsent.Enabled)
-                {
-                    DrawCheckboxCheckmark(g, usageAnalyticsRect, Color.FromArgb(100, 200, 100));
-                }
-
-                var usageAnalyticsLabelRect = new Rectangle(
-                    usageAnalyticsRect.Right + 10,
-                    y + 120 + TaskbarWindowRowShift,
-                    contentWidth - 10,
-                    ExpandedRowHeight);
-                g.DrawString("Share app usage diagnostics", _labelFont, _textBrush, usageAnalyticsLabelRect, rowFmt);
-            }
-
-            // --- Capture-exclusion row (40px, both editions): hides the arrow/
-            // eval/engine-lines overlays from screen capture. Every button row
-            // below shifts down by CaptureExclusionRowShift (always on). ---
-            var captureExclusionRect = GetExcludeOverlaysFromCaptureCheckboxRect();
-            g.DrawRectangle(outlinePen, captureExclusionRect);
-            if (_excludeOverlaysFromCapture)
-            {
-                DrawCheckboxCheckmark(g, captureExclusionRect, Color.FromArgb(100, 200, 100));
-            }
-
-            var captureExclusionLabelRect = new Rectangle(
-                captureExclusionRect.Right + 10,
-                y + 120 + TaskbarWindowRowShift + UsageAnalyticsRowShift,
-                contentWidth - 10,
-                ExpandedRowHeight);
-            g.DrawString("Hide overlays from screen capture", _labelFont, _textBrush, captureExclusionLabelRect, rowFmt);
-
-            int buttonRowTop = y + 124 + TaskbarWindowRowShift + UsageAnalyticsRowShift + CaptureExclusionRowShift;
-            var keyButtonRect = GetKeyBindingsButtonRect();
-            DrawAppActionButton(g, keyButtonRect, buttonBorderPen, _hoveredAppAction == "keys");
-            g.DrawString("Key Bindings", _labelFont, _textBrush, keyButtonRect, centerFmt);
-
-            var summaryRect = new Rectangle(keyButtonRect.Right + 14, buttonRowTop, Math.Max(80, contentX + contentWidth - keyButtonRect.Right - 14), LowerButtonHeight);
-            string summary = $"Overlay {_hotkeys.ToggleOverlay}  W {_hotkeys.AnalyzeWhite}  B {_hotkeys.AnalyzeBlack}  W+B {_hotkeys.AnalyzeBoth}";
-            using var smallFont = new Font(_labelFont.FontFamily, Math.Max(8.5f, _labelFont.Size - 0.7f), FontStyle.Regular);
-            g.DrawString(summary, smallFont, mutedBrush, summaryRect, rowFmt);
-
-            var evalModeButtonRect = GetEvalDisplayModeButtonRect();
-            DrawAppActionButton(g, evalModeButtonRect, buttonBorderPen, _hoveredAppAction == "evalmode");
-            g.DrawString("Eval Mode", _labelFont, _textBrush, evalModeButtonRect, centerFmt);
-
-            var evalModeNoteRect = new Rectangle(evalModeButtonRect.Right + 14, evalModeButtonRect.Y, Math.Max(80, contentX + contentWidth - evalModeButtonRect.Right - 14), LowerButtonHeight);
-            g.DrawString(_evalDisplayMode == EvalDisplayMode.Bar ? "Bar with scale markers" : "Notch score above board", smallFont, mutedBrush, evalModeNoteRect, rowFmt);
-
-            var hardwareIdButtonRect = GetHardwareIdButtonRect();
-            DrawAppActionButton(g, hardwareIdButtonRect, buttonBorderPen, _hoveredAppAction == "hwid");
-                    g.DrawString("Show HWID", _labelFont, _textBrush, hardwareIdButtonRect, centerFmt);
-
-            var hardwareIdNoteRect = new Rectangle(hardwareIdButtonRect.Right + 14, hardwareIdButtonRect.Y, Math.Max(80, contentX + contentWidth - hardwareIdButtonRect.Right - 14), LowerButtonHeight);
-            g.DrawString("Copies the license HWID", smallFont, mutedBrush, hardwareIdNoteRect, rowFmt);
-
-            var licenseStatusButtonRect = GetLicenseStatusButtonRect();
-            DrawAppActionButton(g, licenseStatusButtonRect, buttonBorderPen, _hoveredAppAction == "license");
-            g.DrawString("License Status", _labelFont, _textBrush, licenseStatusButtonRect, centerFmt);
-
-            var licenseStatusNoteRect = new Rectangle(licenseStatusButtonRect.Right + 14, licenseStatusButtonRect.Y, Math.Max(80, contentX + contentWidth - licenseStatusButtonRect.Right - 14), LowerButtonHeight);
-            g.DrawString("Checks app and engine access", smallFont, mutedBrush, licenseStatusNoteRect, rowFmt);
-
-            var aboutButtonRect = GetAboutButtonRect();
-            DrawAppActionButton(g, aboutButtonRect, buttonBorderPen, _hoveredAppAction == "about");
-            g.DrawString("About", _labelFont, _textBrush, aboutButtonRect, centerFmt);
-
-            var aboutNoteRect = new Rectangle(aboutButtonRect.Right + 14, aboutButtonRect.Y, Math.Max(80, contentX + contentWidth - aboutButtonRect.Right - 14), LowerButtonHeight);
-            g.DrawString("Version and updates", smallFont, mutedBrush, aboutNoteRect, rowFmt);
-
-            var websiteButtonRect = GetWebsiteButtonRect();
-            DrawAppActionButton(g, websiteButtonRect, buttonBorderPen, _hoveredAppAction == "website");
-            g.DrawString("Visit Website", _labelFont, _textBrush, websiteButtonRect, centerFmt);
-
-            var websiteNoteRect = new Rectangle(websiteButtonRect.Right + 14, websiteButtonRect.Y, Math.Max(80, contentX + contentWidth - websiteButtonRect.Right - 14), LowerButtonHeight);
-            g.DrawString("Opens chesskit.ai", smallFont, mutedBrush, websiteNoteRect, rowFmt);
-        }
-
-        private void DrawAppActionButton(Graphics g, Rectangle rect, Pen borderPen, bool hovered)
-        {
-            using var buttonBrush = new SolidBrush(hovered ? Color.FromArgb(74, 78, 90) : Color.FromArgb(55, 55, 58));
-            using var path = GetRoundedRectangle(rect, 4);
-            g.FillPath(buttonBrush, path);
-            g.DrawPath(borderPen, path);
-        }
-
-        private void DrawSectionCard(Graphics g, Rectangle rect, string title)
-        {
-            using var fillBrush = new SolidBrush(Color.FromArgb(240, 31, 31, 34));
-            using var borderPen = new Pen(Color.FromArgb(130, 95, 95, 100), 1);
-            using var titleBrush = new SolidBrush(Color.FromArgb(245, 245, 245));
-            using var titleFont = new Font(_buttonFont.FontFamily, _buttonFont.Size, FontStyle.Bold);
-
-            using var path = GetRoundedRectangle(rect, 8);
-            g.FillPath(fillBrush, path);
-            g.DrawPath(borderPen, path);
-
-            g.DrawString(title, titleFont, titleBrush, rect.X + 16, rect.Y + 14);
-        }
-
-        private void DrawTrimmedText(Graphics g, string text, Font font, Brush brush, Rectangle rect)
-        {
-            using var format = new StringFormat
-            {
-                Alignment = StringAlignment.Near,
-                LineAlignment = StringAlignment.Center,
-                Trimming = StringTrimming.EllipsisCharacter,
-                FormatFlags = StringFormatFlags.NoWrap
-            };
-            g.DrawString(text, font, brush, rect, format);
-        }
-
-        private void DrawCheckboxCheckmark(Graphics g, Rectangle rect, Color color)
-        {
-            using var pen = new Pen(color, 2.2f)
-            {
-                StartCap = LineCap.Round,
-                EndCap = LineCap.Round
-            };
-
-            Point p1 = new Point(rect.X + 4, rect.Y + rect.Height / 2 + 1);
-            Point p2 = new Point(rect.X + 8, rect.Bottom - 5);
-            Point p3 = new Point(rect.Right - 4, rect.Y + 4);
-            g.DrawLines(pen, new[] { p1, p2, p3 });
-        }
-
-        private Rectangle GetInfiniteAnalysisCheckboxRect()
-        {
-            var analysisRect = GetAnalysisSectionRect();
-            int x = analysisRect.X + ExpandedCardPadding;
-            int y = analysisRect.Y + ExpandedHeaderTop;
-            int checkboxX = x + SliderLabelWidth + SliderTrackWidth + SliderValueWidth + 46;
-            return new Rectangle(checkboxX, y + 11, LowerCheckboxSize, LowerCheckboxSize);
-        }
-
-        private Rectangle GetCoachCardCheckboxRect()
-        {
-            var analysisRect = GetAnalysisSectionRect();
-            int x = analysisRect.X + ExpandedCardPadding;
-            int y = analysisRect.Y + ExpandedHeaderTop + ExpandedRowHeight * 4;
-            int checkboxX = x + SliderLabelWidth + SliderTrackWidth + SliderValueWidth + 46;
-            return new Rectangle(checkboxX, y + 11, LowerCheckboxSize, LowerCheckboxSize);
-        }
-
-        private void DrawInfiniteAnalysisToggle(Graphics g, int x, int y)
-        {
-            var checkboxRect = GetInfiniteAnalysisCheckboxRect();
-            using var checkboxPen = new Pen(Color.FromArgb(160, 160, 160), 1);
-            using var mutedBrush = new SolidBrush(Color.FromArgb(180, 185, 195));
-            using var activeBrush = new SolidBrush(Color.FromArgb(235, 240, 250));
-            using var fmt = new StringFormat
-            {
-                Alignment = StringAlignment.Near,
-                LineAlignment = StringAlignment.Center,
-                FormatFlags = StringFormatFlags.NoWrap
-            };
-
-            g.DrawRectangle(checkboxPen, checkboxRect);
-            if (_infiniteAnalysis)
-                DrawCheckboxCheckmark(g, checkboxRect, Color.FromArgb(100, 200, 100));
-
-            var labelRect = new Rectangle(checkboxRect.Right + 8, y, 130, ExpandedRowHeight);
-            g.DrawString("Infinite", _labelFont, _infiniteAnalysis ? activeBrush : mutedBrush, labelRect, fmt);
-        }
-
-        private void DrawCoachCardToggle(Graphics g, int x, int y, bool enabled)
-        {
-            var checkboxRect = GetCoachCardCheckboxRect();
-            using var checkboxPen = new Pen(enabled ? Color.FromArgb(160, 160, 160) : Color.FromArgb(80, 120, 120, 125), 1);
-            using var mutedBrush = new SolidBrush(enabled ? Color.FromArgb(180, 185, 195) : Color.FromArgb(105, 145, 145, 150));
-            using var activeBrush = new SolidBrush(Color.FromArgb(235, 240, 250));
-            using var fmt = new StringFormat
-            {
-                Alignment = StringAlignment.Near,
-                LineAlignment = StringAlignment.Center,
-                FormatFlags = StringFormatFlags.NoWrap
-            };
-
-            g.DrawRectangle(checkboxPen, checkboxRect);
-            if (enabled && _coachCardEnabled)
-                DrawCheckboxCheckmark(g, checkboxRect, Color.FromArgb(100, 200, 100));
-
-            var labelRect = new Rectangle(checkboxRect.Right + 8, y, 130, ExpandedRowHeight);
-            g.DrawString("Coach Card", _labelFont, enabled && _coachCardEnabled ? activeBrush : mutedBrush, labelRect, fmt);
-        }
-
-        private void DrawSlider(Graphics g, int x, int y, string label, int value, int min, int max, bool enabled = true)
-        {
-            int labelX = string.Equals(label, "Max ELO", StringComparison.Ordinal) ? x + 34 : x;
-            using var disabledBrush = new SolidBrush(Color.FromArgb(105, 145, 145, 150));
-            Brush labelBrush = enabled ? _textBrush : disabledBrush;
-            g.DrawString(label, _labelFont, labelBrush, labelX, y + 8);
-
-            int trackX = x + SliderLabelWidth;
-            int trackWidth = SliderTrackWidth;
-            int trackY = y + 20;
-
-            using (var trackPen = new Pen(enabled ? Color.FromArgb(80, 150, 150, 150) : Color.FromArgb(45, 120, 120, 125), 2))
-            {
-                g.DrawLine(trackPen, trackX, trackY, trackX + trackWidth, trackY);
-            }
-
-            float position;
-            if (label.Contains("Hash"))
-            {
-                // Special handling for hash sizes
-                if (value <= 32) position = 0;
-                else if (value <= 64) position = 0.167f;
-                else if (value <= 128) position = 0.333f;
-                else if (value <= 256) position = 0.5f;
-                else if (value <= 512) position = 0.667f;
-                else position = 1.0f;
-            }
-            else
-            {
-                position = max <= min ? 0f : (float)(value - min) / (max - min);
-            }
-
-            int thumbX = trackX + (int)(position * trackWidth);
-
-            // Highlight the currently dragged slider
-            Color thumbColor = !enabled
-                ? Color.FromArgb(95, 120, 120, 126)
-                : (_isDragging && GetSliderNameFromLabel(label) == _draggingSlider)
-                ? Color.FromArgb(250, 150, 200, 250)
-                : Color.FromArgb(200, 100, 150, 250);
-
-            using (var thumbBrush = new SolidBrush(thumbColor))
-            {
-                g.FillEllipse(thumbBrush, thumbX - 7, trackY - 7, 14, 14);
-            }
-
-            var valueRect = new Rectangle(trackX + trackWidth + 10, y + 2, SliderValueWidth, 24);
-            using var valueFormat = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
-            string valueText = string.Equals(label, "Depth", StringComparison.Ordinal) && value >= InfiniteDepthSliderValue
-                ? "\u221E"
-                : value.ToString();
-            g.DrawString(valueText, _labelFont, labelBrush, valueRect, valueFormat);
-        }
 
         private void ShowEngineDropdownMenu(Rectangle dropdownBounds)
         {
@@ -4196,35 +2618,60 @@ namespace ChessKit
                 }
             }
 
-            var contextMenu = new ContextMenuStrip();
+            var contextMenu = CreateEngineMenu(_engineManager);
             _engineDropdownMenu = contextMenu;
-            contextMenu.BackColor = Color.FromArgb(40, 40, 42);
-            contextMenu.ForeColor = Color.FromArgb(220, 220, 220);
-            contextMenu.ShowImageMargin = false;
+            contextMenu.Opening += (s, e) =>
+            {
+                SettingChanged?.Invoke("SoftObstructingUiActive", true);
+                Invalidate();
+            };
+            contextMenu.Closed += (s, e) =>
+            {
+                _engineDropdownClosedAtUtc = DateTime.UtcNow;
+                SettingChanged?.Invoke("SoftObstructingUiActive", false);
+                if (ReferenceEquals(_engineDropdownMenu, contextMenu)) _engineDropdownMenu = null;
+                // Let ToolStrip finish closing its native menu handle before disposal.
+                if (IsHandleCreated && !Disposing && !IsDisposed)
+                {
+                    Invalidate();
+                    BeginInvoke(new Action(contextMenu.Dispose));
+                }
+            };
+            contextMenu.Show(PointToScreen(ScaleToDevice(dropdownBounds.Location)));
+        }
 
-            var localEngines = _engineManager.LocalEngines.ToList();
-            var remoteEngines = _engineManager.RemoteEngines.ToList();
-            string? currentKey = _engineManager.CurrentEngine?.Key;
+        private ContextMenuStrip CreateEngineMenu(EngineManager manager)
+        {
+            var contextMenu = new ContextMenuStrip
+            {
+                BackColor = StripBack, ForeColor = PanelText, ShowImageMargin = false,
+                Renderer = new EngineMenuRenderer(), Font = _labelFont
+            };
+
+            var localEngines = manager.LocalEngines.ToList();
+            var remoteEngines = manager.RemoteEngines.ToList();
+            string? currentKey = manager.CurrentEngine?.Key;
 
             ToolStripMenuItem Dark(string text) => new(text)
             {
-                BackColor = Color.FromArgb(40, 40, 42),
-                ForeColor = Color.FromArgb(220, 220, 220),
+                BackColor = StripBack, ForeColor = PanelText,
+                Padding = new Padding(6, 6, 10, 6)
             };
 
             void AddCategoryHeader(string text)
             {
                 var header = Dark(text);
                 header.Enabled = false;
-                header.ForeColor = Color.FromArgb(150, 150, 155);
-                header.Font = new Font(header.Font, FontStyle.Bold);
+                header.ForeColor = PanelMuted;
+                header.Font = _metricsFont;
                 contextMenu.Items.Add(header);
             }
 
             void SelectEngine(EngineInfo engine)
             {
                 _selectedEngineName = engine.DisplayName;
-                _engineManager.SetCurrentEngine(engine);
+                manager.SetCurrentEngine(engine);
+                if (_isExpanded) ResizeToolbarForCurrentDpi();
                 SettingChanged?.Invoke("EngineChanged", engine.ExecutablePath);
                 Invalidate();
             }
@@ -4234,8 +2681,8 @@ namespace ChessKit
                 if (isCurrent)
                 {
                     item.Text = "●  " + item.Text;
-                    item.ForeColor = Color.FromArgb(120, 230, 150);   // bright green = active
-                    item.Font = new Font(item.Font, FontStyle.Bold);
+                    item.ForeColor = StripMint;
+                    item.Font = _buttonFont;
                 }
                 else
                 {
@@ -4255,8 +2702,10 @@ namespace ChessKit
                 var rename = Dark("Rename…");
                 rename.Click += (s, e) => RenameEngine(engine);
                 var remove = Dark("Remove from list");
-                remove.Click += (s, e) => { _engineManager.RemoveEngine(engine); Invalidate(); };
+                remove.Click += (s, e) => { manager.RemoveEngine(engine); Invalidate(); };
 
+                item.DropDown.Renderer = contextMenu.Renderer;
+                item.DropDown.BackColor = StripBack;
                 item.DropDownItems.Add(use);
                 item.DropDownItems.Add(new ToolStripSeparator());
                 item.DropDownItems.Add(rename);
@@ -4285,7 +2734,7 @@ namespace ChessKit
             {
                 if (localEngines.Count > 0)
                     contextMenu.Items.Add(new ToolStripSeparator());
-                AddCategoryHeader("Remote engines (server)");
+                AddCategoryHeader("Server engines");
                 foreach (var engine in remoteEngines)
                     AddRemoteEngine(engine);
             }
@@ -4298,30 +2747,9 @@ namespace ChessKit
             contextMenu.Items.Add(installItem);
 
             var resetItem = Dark("Reset / restore all local engines");
-            resetItem.Click += (s, e) => { _engineManager.ResetEngines(); Invalidate(); };
+            resetItem.Click += (s, e) => { manager.ResetEngines(); Invalidate(); };
             contextMenu.Items.Add(resetItem);
-
-            // Notify Program.cs to pause board detection while the dropdown
-            // is open - it overlaps the chess board area and YOLO produces
-            // garbage FENs from the occluded image.
-            contextMenu.Opening += (s, e) => SettingChanged?.Invoke("SoftObstructingUiActive", true);
-            contextMenu.Closed += (s, e) =>
-            {
-                _engineDropdownClosedAtUtc = DateTime.UtcNow;
-                SettingChanged?.Invoke("SoftObstructingUiActive", false);
-                if (ReferenceEquals(_engineDropdownMenu, contextMenu))
-                {
-                    _engineDropdownMenu = null;
-                }
-            };
-
-            // Convert client coordinates to screen coordinates. Use .Y (the top
-            // of dropdownBounds, which is already the button's bottom edge: the
-            // caller passes Rectangle(x, y + buttonHeight, ...)). Using .Bottom
-            // here added the rectangle's dummy 200px height as a downward offset,
-            // which (after DPI scaling) dropped the menu ~1/4 screen below.
-            var screenPoint = PointToScreen(ScaleToDevice(new Point(dropdownBounds.X, dropdownBounds.Y)));
-            contextMenu.Show(screenPoint);
+            return contextMenu;
         }
 
         private void RenameEngine(EngineInfo engine)
@@ -4418,290 +2846,48 @@ namespace ChessKit
             }
         }
 
-        // Helper method to map label to slider name
-        private string? GetSliderNameFromLabel(string label)
+
+        private static readonly (int Row, string Label, int Min, int Max, int Step)[] TimingSliders =
+        [
+            (3, "Travel (ms)", 75, 350, 5),
+            (5, "Easy (ms)", 0, 2000, 25),
+            (6, "Complex (ms)", 0, 6000, 50),
+            (7, "Variation (ms)", 0, 500, 5)
+        ];
+
+
+        private void EditArrowStyle() => EditOverlayStyle("ArrowStyle");
+
+        private void EditOverlayStyle(string key)
         {
-            if (label.Contains("Depth")) return "MaxDepth";
-            if (label.Contains("Threads")) return "Threads";
-            if (label.Contains("Arrows") || label.Contains("Pixels")) return "Arrows";
-            if (label.Contains("Coach Level")) return "CoachLevel";
-            if (label.Contains("Coach Marks")) return "CoachMarks";
-            if (label.Contains("Hash")) return "Hash";
-            if (label.Contains("Max ELO")) return "MaxElo";
-            return null;
-        }
-
-        private Rectangle GetSpeculativeCheckboxRect(int x, int y)
-        {
-            // Vertically center an 18px checkbox in the 40px enable row.
-            // Checkbox X is the indented content column, not the section's edge.
-            int cy = y + (40 - LowerCheckboxSize) / 2;   // = y + 11
-            int cx = x + SpeculativeContentIndent;
-            return new Rectangle(cx, cy, LowerCheckboxSize, LowerCheckboxSize);
-        }
-
-        private Rectangle GetSpeculativeModeButtonRect(int x, int y)
-        {
-            // Mode row sits one full 40px row below the enable row. Button is
-            // placed IMMEDIATELY AFTER the "Mode" label using the measured
-            // label width so it stays correct at any DPI / font scaling.
-            int rowTop = y + 40;
-            int btnY = rowTop + (40 - LowerButtonHeight) / 2;
-            int labelX = x + SpeculativeContentIndent;
-            int btnX = labelX + _modeLabelWidth + 16;   // 16px gap after label
-            return new Rectangle(btnX, btnY, LowerButtonWidth, LowerButtonHeight);
-        }
-
-        private Rectangle GetBlitzModeButtonRect(int x, int y)
-        {
-            int rowTop = y + 80;
-            int btnY = rowTop + (40 - LowerButtonHeight) / 2;
-            int labelX = x + SpeculativeContentIndent;
-            int btnX = labelX + _blitzModeLabelWidth + 16;
-            return new Rectangle(btnX, btnY, LowerButtonWidth, LowerButtonHeight);
-        }
-
-        // The Bullet profile row exists only for Licensed sessions: the
-        // speculative prefetch/PV cache it widens is force-off for Free, so
-        // the profile would only lower depth there. Runtime property (not a
-        // cached bool) because the edition can flip mid-session when the
-        // license verifies; every layout/draw/hit-test call re-evaluates.
-        private static bool ShowBulletProfileRow => !BuildLimits.IsFreeEdition;
-
-        private Rectangle GetBulletProfileCheckboxRect(int x, int y)
-        {
-            // One full 40px row below the Blitz row; same checkbox geometry
-            // as the speculative enable row.
-            int cy = y + 120 + (40 - LowerCheckboxSize) / 2;
-            int cx = x + SpeculativeContentIndent;
-            return new Rectangle(cx, cy, LowerCheckboxSize, LowerCheckboxSize);
-        }
-
-        // The "Show taskbar window" row exists only for Licensed sessions: the
-        // Free Edition's taskbar window is a mandatory affordance (upsell +
-        // quick actions), so Free never gets to hide it. Runtime property (not
-        // a cached bool) for the same reason as ShowBulletProfileRow: the
-        // edition can flip mid-session when the license verifies.
-        private static bool ShowTaskbarWindowRow => !BuildLimits.IsFreeEdition;
-
-        // Extra Y consumed by the taskbar-window row: every app-section row
-        // below the tray-icon row shifts down by one 40px row when visible.
-        private static int TaskbarWindowRowShift => ShowTaskbarWindowRow ? ExpandedRowHeight : 0;
-
-        // Public/source builds can compile the telemetry transport out entirely.
-        // In that case this row consumes no space and has no hit target.
-        private static bool ShowUsageAnalyticsRow => AppUsageTelemetryClient.IsAvailable;
-        private static int UsageAnalyticsRowShift => ShowUsageAnalyticsRow ? ExpandedRowHeight : 0;
-
-        // The capture-exclusion row is shown in BOTH editions (stream-safety +
-        // feedback-prevention benefit everyone), so it is an always-on 40px
-        // shift applied to the button rows and the section height. It sits below
-        // the optional usage-diagnostics row when that transport is available.
-        private const int CaptureExclusionRowShift = ExpandedRowHeight;
-
-        private Rectangle GetUsageAnalyticsCheckboxRect()
-        {
-            if (!ShowUsageAnalyticsRow)
-                return Rectangle.Empty;
-
-            var appRect = GetAppSectionRect();
-            int x = appRect.X + 18 + SpeculativeContentIndent;
-            int y = appRect.Y + 50 + 120 + TaskbarWindowRowShift + (ExpandedRowHeight - LowerCheckboxSize) / 2;
-            return new Rectangle(x, y, LowerCheckboxSize, LowerCheckboxSize);
-        }
-
-        private Rectangle GetExcludeOverlaysFromCaptureCheckboxRect()
-        {
-            var appRect = GetAppSectionRect();
-            int x = appRect.X + 18 + SpeculativeContentIndent;
-            int y = appRect.Y + 50 + 120 + TaskbarWindowRowShift + UsageAnalyticsRowShift + (ExpandedRowHeight - LowerCheckboxSize) / 2;
-            return new Rectangle(x, y, LowerCheckboxSize, LowerCheckboxSize);
-        }
-
-        private Rectangle GetTaskbarIconCheckboxRect()
-        {
-            var appRect = GetAppSectionRect();
-            int x = appRect.X + 18 + SpeculativeContentIndent;
-            int y = appRect.Y + 50 + (40 - LowerCheckboxSize) / 2;
-            return new Rectangle(x, y, LowerCheckboxSize, LowerCheckboxSize);
-        }
-
-        private Rectangle GetShowTaskbarWindowCheckboxRect()
-        {
-            // One full 40px row below the tray-icon row (Licensed only).
-            var appRect = GetAppSectionRect();
-            int x = appRect.X + 18 + SpeculativeContentIndent;
-            int y = appRect.Y + 50 + 40 + (40 - LowerCheckboxSize) / 2;
-            return new Rectangle(x, y, LowerCheckboxSize, LowerCheckboxSize);
-        }
-
-        private Rectangle GetSettingsToolbarVisibilityCheckboxRect()
-        {
-            var appRect = GetAppSectionRect();
-            int x = appRect.X + 18 + SpeculativeContentIndent;
-            int y = appRect.Y + 50 + 40 + TaskbarWindowRowShift + (40 - LowerCheckboxSize) / 2;
-            return new Rectangle(x, y, LowerCheckboxSize, LowerCheckboxSize);
-        }
-
-        private Rectangle GetToolbarNetworkStatsCheckboxRect()
-        {
-            var appRect = GetAppSectionRect();
-            int x = appRect.X + 18 + SpeculativeContentIndent;
-            int y = appRect.Y + 50 + 80 + TaskbarWindowRowShift + (40 - LowerCheckboxSize) / 2;
-            return new Rectangle(x, y, LowerCheckboxSize, LowerCheckboxSize);
-        }
-
-        private Rectangle GetKeyBindingsButtonRect()
-        {
-            var appRect = GetAppSectionRect();
-            int x = appRect.X + 18 + SpeculativeContentIndent;
-            int y = appRect.Y + 50 + 124 + TaskbarWindowRowShift + UsageAnalyticsRowShift + CaptureExclusionRowShift;
-            return new Rectangle(x, y, 150, LowerButtonHeight);
-        }
-
-        private Rectangle GetEvalDisplayModeButtonRect()
-        {
-            var appRect = GetAppSectionRect();
-            int x = appRect.X + 18 + SpeculativeContentIndent;
-            int y = appRect.Y + 50 + 164 + TaskbarWindowRowShift + UsageAnalyticsRowShift + CaptureExclusionRowShift;
-            return new Rectangle(x, y, 150, LowerButtonHeight);
-        }
-
-        private Rectangle GetHardwareIdButtonRect()
-        {
-            var appRect = GetAppSectionRect();
-            int x = appRect.X + 18 + SpeculativeContentIndent;
-            int y = appRect.Y + 50 + 204 + TaskbarWindowRowShift + UsageAnalyticsRowShift + CaptureExclusionRowShift;
-            return new Rectangle(x, y, 150, LowerButtonHeight);
-        }
-
-        private Rectangle GetWebsiteButtonRect()
-        {
-            var appRect = GetAppSectionRect();
-            int x = appRect.X + 18 + SpeculativeContentIndent;
-            int y = appRect.Y + 50 + 324 + TaskbarWindowRowShift + UsageAnalyticsRowShift + CaptureExclusionRowShift;
-            return new Rectangle(x, y, 150, LowerButtonHeight);
-        }
-
-        private Rectangle GetLicenseStatusButtonRect()
-        {
-            var appRect = GetAppSectionRect();
-            int x = appRect.X + 18 + SpeculativeContentIndent;
-            int y = appRect.Y + 50 + 244 + TaskbarWindowRowShift + UsageAnalyticsRowShift + CaptureExclusionRowShift;
-            return new Rectangle(x, y, 150, LowerButtonHeight);
-        }
-
-        private Rectangle GetAboutButtonRect()
-        {
-            var appRect = GetAppSectionRect();
-            int x = appRect.X + 18 + SpeculativeContentIndent;
-            int y = appRect.Y + 50 + 284 + TaskbarWindowRowShift + UsageAnalyticsRowShift + CaptureExclusionRowShift;
-            return new Rectangle(x, y, 150, LowerButtonHeight);
-        }
-
-        private int GetSpeculativeSectionStartY()
-        {
-            return GetSpeculativeSectionRect().Y + 50;
-        }
-
-        private Rectangle GetAnalysisSectionRect()
-        {
-            int panelX = 14;
-            int panelY = 14;
-            int panelWidth = GetLogicalClientRectangle().Width - 28;
-            // Layout below the header:
-            //   slider rows (Depth..Hash, with Coach rows) = AnalysisSliderRowCount * ExpandedRowHeight
-            //   10px section break before Max ELO          = SliderToEloGap
-            //   Max ELO row + Engine row                   = 2 * ExpandedRowHeight
-            //   (if HumanEngine) 12px gap + Human sub-card
-            //   18px bottom pad inside the parent card
-            int analysisSectionHeight = ExpandedHeaderTop
-                + (ExpandedRowHeight * AnalysisSliderRowCount)
-                + SliderToEloGap
-                + (ExpandedRowHeight * 2)
-                + (IsHumanEngineSelected() ? (12 + HumanSectionHeight) : 0)
-                + 18;
-            return new Rectangle(panelX, panelY, panelWidth, analysisSectionHeight);
-        }
-
-        private Rectangle GetSpeculativeSectionRect()
-        {
-            var analysisRect = GetAutoMoveSectionRect();
-            // The Bullet profile row adds one 40px row when visible; the note
-            // block keeps its height because everything below shifts with it.
-            int height = SpeculativeSectionHeight + (ShowBulletProfileRow ? ExpandedRowHeight : 0);
-            return new Rectangle(analysisRect.X, analysisRect.Bottom + ExpandedSectionGap, analysisRect.Width, height);
-        }
-
-        private Rectangle GetAutoMoveSectionRect()
-        {
-            var analysis = GetAnalysisSectionRect();
-            return new Rectangle(analysis.X, analysis.Bottom + ExpandedSectionGap, analysis.Width,
-                ExpandedHeaderTop + 2 * ExpandedRowHeight + 18);
-        }
-
-        private Rectangle GetAutoMoveModeRect(AutoMoveMode mode)
-        {
-            var section = GetAutoMoveSectionRect();
-            int x = section.X + ExpandedCardPadding + SliderLabelWidth;
-            int width = Math.Min(170, (section.Right - ExpandedCardPadding - x) / 2);
-            return new Rectangle(x + (mode == AutoMoveMode.SemiAuto ? width : 0),
-                section.Y + ExpandedHeaderTop + 4, width, 32);
-        }
-
-        private Rectangle GetAutoMoveKeyRect()
-        {
-            var mode = GetAutoMoveModeRect(AutoMoveMode.FullAuto);
-            return new Rectangle(mode.X, mode.Y + ExpandedRowHeight, mode.Width, mode.Height);
-        }
-
-        private void DrawAutoMoveSettings(Graphics g)
-        {
-            var section = GetAutoMoveSectionRect();
-            using var pen = new Pen(Color.FromArgb(160, 160, 160));
-            using var format = new StringFormat { LineAlignment = StringAlignment.Center,
-                FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
-            var full = GetAutoMoveModeRect(AutoMoveMode.FullAuto);
-            g.DrawString("Mode", _labelFont, _textBrush,
-                new Rectangle(section.X + ExpandedCardPadding, full.Y, SliderLabelWidth, full.Height), format);
-            foreach (AutoMoveMode mode in Enum.GetValues<AutoMoveMode>())
+            SettingChanged?.Invoke("BindingCaptureActive", true);
+            SettingChanged?.Invoke("SoftObstructingUiActive", true);
+            try
             {
-                var rect = GetAutoMoveModeRect(mode);
-                using var fill = new SolidBrush(_autoMoveMode == mode
-                    ? Color.FromArgb(55, 105, 155) : Color.FromArgb(42, 42, 46));
-                g.FillRectangle(fill, rect);
-                g.DrawRectangle(pen, rect);
-                using var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-                g.DrawString(mode == AutoMoveMode.FullAuto ? "Full Auto" : "Semi Auto", _labelFont, _textBrush, rect, center);
-            }
-            var key = GetAutoMoveKeyRect();
-            g.DrawString("Move key", _labelFont, _textBrush,
-                new Rectangle(section.X + ExpandedCardPadding, key.Y, SliderLabelWidth, key.Height), format);
-            using var keyFill = new SolidBrush(Color.FromArgb(42, 42, 46));
-            g.FillRectangle(keyFill, key);
-            g.DrawRectangle(pen, key);
-            g.DrawString(HotkeyBindings.KeyDisplayName(_hotkeys.PlayAutoMove), _labelFont, _textBrush,
-                new Rectangle(key.X + 10, key.Y, key.Width - 32, key.Height), format);
-            IconRenderer.Draw(g, IconRenderer.Paths.Keyboard,
-                new Rectangle(key.Right - 23, key.Y + 8, 16, 16), Color.White);
-        }
-
-        private bool HandleAutoMoveSettingsClick(Point point)
-        {
-            foreach (AutoMoveMode mode in Enum.GetValues<AutoMoveMode>())
-            {
-                if (!GetAutoMoveModeRect(mode).Contains(point)) continue;
-                if (_autoMoveMode != mode)
+                using var editor = key switch
                 {
-                    _autoMoveMode = mode;
-                    SaveAppSettings();
-                    SettingChanged?.Invoke("AutoMoveMode", mode);
+                    "PixelStyle" => new ArrowStyleForm(PixelStyle, GetArrowCount()),
+                    "EvalStyle" => new ArrowStyleForm(EvalStyle),
+                    _ => new ArrowStyleForm(ArrowStyle, GetArrowCount())
+                };
+                if (editor.ShowDialog(this) != DialogResult.OK) return;
+                object value;
+                switch (key)
+                {
+                    case "PixelStyle" when PixelStyle!=editor.Pixels: value=PixelStyle=editor.Pixels; break;
+                    case "EvalStyle" when EvalStyle!=editor.Evaluation: value=EvalStyle=editor.Evaluation; break;
+                    case "ArrowStyle" when ArrowStyle!=editor.Result: value=ArrowStyle=editor.Result; break;
+                    default: return;
                 }
-                return true;
+                if (!SaveAppSettings()) ShowTransientStatus("Overlay settings could not be saved", 4000);
+                SettingChanged?.Invoke(key,value);
+                Invalidate();
             }
-            if (!GetAutoMoveKeyRect().Contains(point)) return false;
-            OpenAutoMoveKeyBinding();
-            return true;
+            finally
+            {
+                SettingChanged?.Invoke("SoftObstructingUiActive", false);
+                SettingChanged?.Invoke("BindingCaptureActive", false);
+            }
         }
 
         private void OpenAutoMoveKeyBinding()
@@ -4730,91 +2916,8 @@ namespace ChessKit
             }
         }
 
-        private Rectangle GetAppSectionRect()
-        {
-            var speculativeRect = GetSpeculativeSectionRect();
-            // Optional taskbar-window and usage-diagnostics rows add 40px when
-            // visible; capture exclusion adds one row in both editions.
-            int height = AppSectionHeight + TaskbarWindowRowShift + UsageAnalyticsRowShift + CaptureExclusionRowShift;
-            return new Rectangle(speculativeRect.X, speculativeRect.Bottom + ExpandedSectionGap, speculativeRect.Width, height);
-        }
 
-        private Rectangle GetSliderTrackRect(int sliderIndex)
-        {
-            var analysisRect = GetAnalysisSectionRect();
-            int x = analysisRect.X + ExpandedCardPadding;
-            int y = analysisRect.Y + ExpandedHeaderTop + ExpandedRowHeight * sliderIndex;
-            int trackX = x + SliderLabelWidth;
-            int trackY = y + 20;
-            return new Rectangle(trackX - 12, trackY - 12, SliderTrackWidth + 24, 24);
-        }
-
-        private Rectangle GetEloCheckboxRect()
-        {
-            var analysisRect = GetAnalysisSectionRect();
-            int x = analysisRect.X + ExpandedCardPadding;
-            int y = analysisRect.Y + ExpandedHeaderTop + ExpandedRowHeight * AnalysisSliderRowCount + SliderToEloGap;
-            // Place the checkbox AFTER the rendered "Max ELO" text, with a
-            // 14px gap. We use the measured width of the label so this works
-            // correctly at any DPI / font scaling, instead of guessing.
-            int checkboxX = x + _maxEloLabelWidth + 14;
-            // 18px checkbox vertically centered on row midline (y+20) ? top y+11.
-            return new Rectangle(checkboxX, y + 11, 18, 18);
-        }
-
-        private Rectangle GetEloSliderTrackRect()
-        {
-            var analysisRect = GetAnalysisSectionRect();
-            int x = analysisRect.X + ExpandedCardPadding;
-            int y = analysisRect.Y + ExpandedHeaderTop + ExpandedRowHeight * AnalysisSliderRowCount + SliderToEloGap;
-            int trackX = x + SliderLabelWidth;
-            int trackY = y + 20;
-            return new Rectangle(trackX - 12, trackY - 12, SliderTrackWidth + 24, 24);
-        }
-
-        private Rectangle GetHumanAdaptiveCheckboxRect()
-        {
-            var humanRect = GetHumanSectionRect();
-            // Adaptive row sits directly under the title, with content INDENTED
-            // from the card's left edge.
-            int rowTop = humanRect.Y + LowerCardHeaderHeight;
-            int cy = rowTop + (40 - LowerCheckboxSize) / 2;   // = rowTop + 11
-            int cx = humanRect.X + LowerCardLeftPad + HumanContentIndent;
-            return new Rectangle(cx, cy, LowerCheckboxSize, LowerCheckboxSize);
-        }
-
-        private Rectangle GetHumanProfileButtonRect()
-        {
-            var humanRect = GetHumanSectionRect();
-            // Profile row is one full 40px row below the adaptive row.
-            int rowTop = humanRect.Y + LowerCardHeaderHeight + 40;
-            int btnY = rowTop + (40 - LowerButtonHeight) / 2;
-            // Button sits IMMEDIATELY AFTER the "Play Profile" label rather
-            // than at the far right of the card. We use the measured width of
-            // the label so the gap stays correct at any DPI / font scaling.
-            int labelX = humanRect.X + LowerCardLeftPad + HumanContentIndent;
-            int btnX = labelX + _playProfileLabelWidth + 16;   // 16px gap after label
-            return new Rectangle(btnX, btnY, LowerButtonWidth, LowerButtonHeight);
-        }
-
-        private Rectangle GetHumanSectionRect()
-        {
-            var analysisRect = GetAnalysisSectionRect();
-            int x = analysisRect.X + 14;
-            // Slider rows + section break + ELO row + Engine row + 12px gap.
-            // Matches the layout used by GetAnalysisSectionRect.
-            int y = analysisRect.Y
-                + ExpandedHeaderTop
-                + ExpandedRowHeight * AnalysisSliderRowCount
-                + SliderToEloGap
-                + ExpandedRowHeight * 2
-                + 12;
-            int width = analysisRect.Width - 28;
-            int height = HumanSectionHeight;
-            return new Rectangle(x, y, width, height);
-        }
-
-        private GraphicsPath GetRoundedRectangle(Rectangle rect, int radius)
+        private static GraphicsPath GetRoundedRectangle(Rectangle rect, int radius)
         {
             GraphicsPath path = new GraphicsPath();
             path.StartFigure();
@@ -4908,6 +3011,7 @@ namespace ChessKit
         {
             if (disposing)
             {
+                _engineDropdownMenu?.Dispose();
                 _buttonToolTip?.Dispose();
                 _updateTimer?.Stop();
                 _updateTimer?.Dispose();
@@ -4916,10 +3020,7 @@ namespace ChessKit
                 _metricsFont?.Dispose();
                 _freeChipFont?.Dispose();
                 _freeLinkFont?.Dispose();
-                _textBrush?.Dispose();
-                _metricsBrush?.Dispose();
                 _backgroundBrush?.Dispose();
-                _hoverBrush?.Dispose();
                 _borderPen?.Dispose();
             }
             base.Dispose(disposing);
@@ -4954,7 +3055,19 @@ namespace ChessKit
         {
             public string Text { get; set; } = "";
             public string Tooltip { get; set; } = "";
-            public Rectangle Bounds { get; set; }
+            public Rectangle Packed { get; set; }
+            public int Gap { get; init; }
+            public Rectangle NaturalBounds { get; private set; }
+            private Rectangle _bounds;
+            public Rectangle Bounds
+            {
+                get => _bounds;
+                set
+                {
+                    if (NaturalBounds.IsEmpty) NaturalBounds = value;
+                    _bounds = value;
+                }
+            }
             public Action? Action { get; set; }
             public ButtonType Type { get; set; } = ButtonType.Button;
             public bool IsActive { get; set; }

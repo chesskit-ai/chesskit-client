@@ -353,6 +353,7 @@ namespace ChessKit
         /// </summary>
         private static Bitmap CaptureRegionDxgi(Rectangle region)
         {
+            PerformanceBudget.PaceDxgi();
             if (_duplicatedOutput == null || _device == null)
                 throw new InvalidOperationException("GPU capture not initialized");
 
@@ -466,6 +467,7 @@ namespace ChessKit
 
         private static Mat CaptureRegionDxgiMat(Rectangle region)
         {
+            PerformanceBudget.PaceDxgi();
             if (_duplicatedOutput == null || _device == null)
                 throw new InvalidOperationException("GPU capture not initialized");
 
@@ -750,6 +752,7 @@ namespace ChessKit
         /// </summary>
         private static Bitmap CaptureScreenGpu()
         {
+            PerformanceBudget.PaceDxgi();
             if (_duplicatedOutput == null || _device == null)
                 throw new InvalidOperationException("GPU capture not initialized");
 
@@ -870,7 +873,7 @@ namespace ChessKit
         private static Bitmap CaptureRegionGdi(Rectangle region)
             => CaptureRegionGdi(region, out _);
 
-        private static Bitmap CaptureRegionGdi(Rectangle region, out Rectangle actualRegion)
+        internal static Bitmap CaptureRegionGdi(Rectangle region, out Rectangle actualRegion)
         {
             var screenBounds = GetVirtualScreenBounds();
             region = Rectangle.Intersect(region, screenBounds);

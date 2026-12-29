@@ -30,6 +30,26 @@ namespace ChessKit
             ScanForEngines();
         }
 
+        // A portable upgrade can leave both bundled engines in the same folder.
+        // Only retire the exact 1.1.6 binary, never a custom build or subfolder.
+        private bool SupersededBundle(string path)
+        {
+            if (!string.Equals(Path.GetFileName(path), "stockfish-windows-x86-64-avx2.exe", StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(Path.GetDirectoryName(Path.GetFullPath(path)), Path.TrimEndingDirectorySeparator(Path.GetFullPath(_enginesPath)), StringComparison.OrdinalIgnoreCase))
+                return false;
+            string replacement = Path.Combine(_enginesPath, "stockfish-windows-x86-64-universal.exe");
+            if (!File.Exists(replacement) || _hidden.Contains("L:" + replacement)) return false;
+            try
+            {
+                using var legacy = File.OpenRead(path);
+                return legacy.Length == 79835136 &&
+                    Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(legacy)) ==
+                    "5F95EAEA0D4EB697381989187CE6EB4D6AD59283C34421765ECC73CDB09BA766";
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
         /// <summary>
         /// Scans the engines directory for UCI-compatible engines
         /// </summary>
@@ -51,6 +71,7 @@ namespace ChessKit
 
             foreach (var exePath in exeFiles)
             {
+                if (SupersededBundle(exePath)) continue;
                 if (hasBundledLc0 &&
                     Path.GetFileName(exePath).Equals("lc0.exe", StringComparison.OrdinalIgnoreCase) &&
                     Path.GetDirectoryName(exePath)?.TrimEnd(Path.DirectorySeparatorChar)

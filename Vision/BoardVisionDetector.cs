@@ -24,6 +24,8 @@ namespace ChessKit
             public int File { get; init; }
             public int RankFromTop { get; init; }
             public double Difference { get; init; }
+            public bool LostPieceDetail { get; internal set; }
+            internal bool NewPieceDetail { get; set; }
         }
 
         public sealed class BoardPixelChangeInfo
@@ -1488,7 +1490,7 @@ namespace ChessKit
             }
         }
 
-        public BoardDiffInfo EstimateBoardDiffFromSnapshot(Mat normalizedPreviousBoard, Mat currentBoard)
+        public BoardDiffInfo EstimateBoardDiffFromSnapshot(Mat normalizedPreviousBoard, Mat currentBoard, int? dropTarget = null)
         {
             try
             {
@@ -1496,7 +1498,7 @@ namespace ChessKit
                     return FullBoardChangedDiff();
 
                 using var normalizedCurrent = NormalizeBoardForDiff(currentBoard);
-                return EstimateNormalizedBoardDiff(normalizedPreviousBoard, normalizedCurrent);
+                return EstimateNormalizedBoardDiff(normalizedPreviousBoard, normalizedCurrent, dropTarget);
             }
             catch
             {
@@ -1504,7 +1506,7 @@ namespace ChessKit
             }
         }
 
-        private static BoardDiffInfo EstimateNormalizedBoardDiff(Mat normalizedPrevious, Mat normalizedCurrent)
+        private static BoardDiffInfo EstimateNormalizedBoardDiff(Mat normalizedPrevious, Mat normalizedCurrent, int? dropTarget = null)
         {
             using var diff = new Mat();
             Cv2.Absdiff(normalizedPrevious, normalizedCurrent, diff);
@@ -1534,6 +1536,42 @@ namespace ChessKit
                             Difference = squareDifference
                         });
                     }
+                }
+            }
+
+            // A tint can change the mean as much as a move. A vacated square
+            // also loses its central piece detail. Ignore edges and coordinates.
+            if (changedSquares is >= 2 and <= 8)
+            {
+                int inset = squareSize / 6;
+                foreach (var square in changedSquareDetails)
+                {
+                    var center = new Rect(square.File * squareSize + inset, square.RankFromTop * squareSize + inset,
+                        squareSize - 2 * inset, squareSize - 2 * inset);
+                    using var after = new Mat(normalizedCurrent, center);
+                    Cv2.MeanStdDev(after, out _, out Scalar afterDeviation);
+                    if (afterDeviation.Val0 > 14)
+                    {
+                        if (square.RankFromTop * 8 + square.File == dropTarget)
+                        {
+                            // A tinted capture target can still contain the original
+                            // piece. Normalized correlation ignores a uniform tint.
+                            using var oldCenter = new Mat(normalizedPrevious, center);
+                            Cv2.MeanStdDev(oldCenter, out _, out Scalar oldDeviation);
+                            if (oldDeviation.Val0 <= 14)
+                                square.NewPieceDetail = afterDeviation.Val0 >= 22;
+                            else
+                            {
+                                using var score = new Mat();
+                                Cv2.MatchTemplate(after, oldCenter, score, TemplateMatchModes.CCoeffNormed);
+                                square.NewPieceDetail = score.At<float>(0, 0) < 0.85f;
+                            }
+                        }
+                        continue;
+                    }
+                    using var before = new Mat(normalizedPrevious, center);
+                    Cv2.MeanStdDev(before, out _, out Scalar beforeDeviation);
+                    square.LostPieceDetail = beforeDeviation.Val0 >= 22 && beforeDeviation.Val0 > 2.5 * afterDeviation.Val0;
                 }
             }
 

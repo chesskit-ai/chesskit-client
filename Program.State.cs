@@ -324,6 +324,8 @@ partial class Program
     // fuse must be resolved by CONFIRMATION, not pixel quiet - a bullet move
     // animates for only a frame or two.
     private static DateTime _pendingRawHideSinceUtc = DateTime.MinValue;
+    private static volatile bool _awaitingRawBoardConfirmation;
+    private static long _nextRawConfirmationProbeMs;
     private const int RawBoardChangePersistHideMs = 120;
     // Verify-consistency damping (see the offset-shift commit site): a MINOR
     // vision-verify offset shift is held here until the next verify reproduces
@@ -367,9 +369,8 @@ partial class Program
     private static BoardVisionDetector? _detector = null;
     internal static string _currentFEN { get => _state.CurrentFen; set => _state.CurrentFen = value; }
     private static string _executionMode = "CPU";
-    private static Mat? _lastConfirmedBoardSnapshot = null;
+    private static readonly object _boardDiffSnapshotLock = new();
     private static Mat? _lastConfirmedBoardDiffSnapshot = null;
-    private static Mat? _lastConfirmedBoardPixelFingerprint = null;
 
     // Active UCI engine
     private static UCIEngine? _stockfish = null;
@@ -528,17 +529,16 @@ partial class Program
     // move, so when the user plays it (the common case - the tool exists to be
     // followed) the next position's arrows are already in hand and paint in
     // ~detect+paint time instead of paying a full network round-trip. Keyed by
-    // board-position + side-to-move (what the detector reliably reproduces);
-    // served by stamping the cached result's AnalysisFen to the live request's
-    // FEN so ApplyAnalysisResult's exact-FEN guard passes. FAIL-SAFE: a wrong
-    // prediction simply never matches the next confirmed position - the guards
-    // make it a cache miss that falls back to a normal request, never wrong
-    // arrows.
+    // board-position + side-to-move; also check rules and engine configuration
+    // before applying a prediction to a confirmed position.
     private sealed class SpeculativePrefetchEntry
     {
         public BestMoveResult Result = null!;
         public int Depth;
         public DateTime StoredUtc;
+        public bool IsContinuation;
+        public object? EngineIdentity;
+        public int SettingsGeneration;
     }
     // Prefetch on/off is a CODE default, intentionally decoupled from the old
     // _speculativeAnalysisEnabled toolbar setting: that setting shipped as a
@@ -737,9 +737,15 @@ partial class Program
     private static readonly int _trackedWindowResizeArrowHoldMs = 350;
     private static DateTime _trackedWindowLastResizeUtc = DateTime.MinValue;
     private static readonly int _trackedWindowResizeSettleMs = 1400;
-    private static System.Drawing.Point _lastMouseFocusScanPoint = System.Drawing.Point.Empty;
-    private static DateTime _lastMouseFocusScanUtc = DateTime.MinValue;
-    private static readonly int _mouseFocusBoardScanCooldownMs = 30000;
+    private static readonly BoardGrid.Focus _gridFocus = new();
+    private static IntPtr _gridWindow;
+    private static Rectangle _gridBounds;
+    private static Rect[] _gridBoards = [];
+    private static long _gridScannedAt;
+    private static long _gridRetryAt;
+    private static Rect? _gridRejected;
+    private static int _gridMisses;
+    private static volatile bool _gridCropLost;
 
     // Set true on any frame where the tracked window's position or size
     // moved more than the stability threshold versus the previous frame.
@@ -830,6 +836,7 @@ partial class Program
     private static bool _lastAnalysisBoardSnapshotVisible = false;
     private static bool _analysisTargetIsAnalysisBoard = false;
     internal static bool _externalBoardDetectedFlipped { get => _state.ExternalBoardDetectedFlipped; set => _state.ExternalBoardDetectedFlipped = value; }
+    private static readonly object _orientationSync = new();
     private static readonly Dictionary<string, bool> _manualOrientationOverrides = new();
     private static readonly Dictionary<string, LinkedListNode<string>> _manualOrientationOverrideNodes = new();
     private static readonly LinkedList<string> _manualOrientationOverrideOrder = new();
@@ -840,9 +847,8 @@ partial class Program
     private const int DismissedOrientationPromptLimit = 1000;
     private static string _pendingOrientationPromptBoardPosition = "";
     private static char _pendingOrientationPromptReferenceColor = 'w';
-    private static bool _orientationPromptVisible = false;
+    private static volatile bool _orientationPromptVisible;
     private static bool _pendingOrientationPromptIsAnalysisBoard = false;
-    private static readonly HashSet<string> _pendingOrientationPromptObservedBoards = new(StringComparer.Ordinal);
     internal static bool _externalOrientationLockedForCurrentGame { get => _state.ExternalOrientationLockedForCurrentGame; set => _state.ExternalOrientationLockedForCurrentGame = value; }
     // Streak tracking for orientation auto-lock: count consecutive confident
     // decisions agreeing before locking, so transient false positives don't
@@ -939,7 +945,6 @@ partial class Program
     internal static int _externalTrackedPositionCount { get => _state.ExternalTrackedPositionCount; set => _state.ExternalTrackedPositionCount = value; }
     private static DateTime _recentOrientationDecisionUntilUtc = DateTime.MinValue;
     private static bool _recentOrientationDecisionFlipped = false;
-    private static bool _recentOrientationDecisionIsAnalysisBoard = false;
     private static char _recentOrientationDecisionReferenceColor = 'w';
     private const int RecentOrientationDecisionWindowMs = 8000;
     private static DateTime _nextAnalysisAttemptUtc = DateTime.MinValue;

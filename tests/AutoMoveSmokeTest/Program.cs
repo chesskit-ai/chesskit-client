@@ -2,7 +2,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using ChessKit;
 
-internal static class Program
+internal static partial class Program
 {
     private const string Start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
     private static readonly DateTime Now = new(2026, 11, 10, 12, 0, 0, DateTimeKind.Utc);
@@ -12,6 +12,88 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args.FirstOrDefault() == "--display")
+        {
+            TestDisplay(args[1]);
+            Console.WriteLine($"PASS: {_checks} toolbar and HUD checks");
+            return;
+        }
+        if (args.FirstOrDefault() == "--game")
+        {
+            TestGameReview(args[1]);
+            Console.WriteLine($"PASS: {_checks} game review checks");
+            return;
+        }
+        if (args.FirstOrDefault()=="--styles")
+        {
+            TestOverlayStyles(args[1]);
+            Console.WriteLine($"PASS: {_checks} style checks");
+            return;
+        }
+        if (args.FirstOrDefault() == "--appearance")
+        {
+            TestAppearance(args[1]);
+            Console.WriteLine($"PASS: {_checks} appearance checks");
+            return;
+        }
+        if (args.FirstOrDefault() == "--toolbar")
+        {
+            TestToolbarVisuals(args[1]);
+            Console.WriteLine($"PASS: {_checks} toolbar and evaluation checks");
+            return;
+        }
+        if (args.FirstOrDefault() == "--coach")
+        {
+            TestBoardCoach(args[1]);
+            Console.WriteLine($"PASS: {_checks} board coach checks");
+            return;
+        }
+        if (args.FirstOrDefault() == "--replay")
+        {
+            TestBoardReplay(args[1]);
+            Console.WriteLine($"PASS: {_checks} internal replay checks");
+            return;
+        }
+        if (args.FirstOrDefault() == "--panel-screens")
+        {
+            TestPanelScreens(args[1]);
+            Console.WriteLine($"PASS: {_checks} responsive settings checks");
+            return;
+        }
+        if (args.FirstOrDefault() == "--panel")
+        {
+            TestTimingSettings(args[1]);
+            Console.WriteLine($"PASS: {_checks} panel checks");
+            return;
+        }
+        if (args.FirstOrDefault() == "--picker")
+        {
+            TestHostPromotion(args[1]);
+            TestPromotionFlow();
+            TestPromotionImages();
+            Console.WriteLine($"PASS: {_checks} promotion checks");
+            return;
+        }
+        if (args.FirstOrDefault() == "--resample")
+        {
+            TestReleaseResample(args);
+            return;
+        }
+        if (args.FirstOrDefault() == "--stability")
+        {
+            TestStability(args);
+            return;
+        }
+        if (args.FirstOrDefault() == "--mixed")
+        {
+            TestMixed(args);
+            return;
+        }
+        if (args.FirstOrDefault() == "--grid")
+        {
+            TestGrid(args);
+            return;
+        }
         TestCoordinates();
         TestMovesAndConfirmation();
         TestInterruptions();
@@ -21,6 +103,10 @@ internal static class Program
         TestSelectionHighlights();
         TestRejectionReasons();
         TestIndependentDisplayModes();
+        TestOverlayOrdering();
+        TestPrimaryMoveIdentity();
+        TestPredictionRules();
+        TestTerminalProbe();
         TestExplicitRetriesAndPointerMotion();
         TestInputMetadataCorrections();
         TestSpamAndPrematureBoardChanges();
@@ -28,6 +114,10 @@ internal static class Program
         TestExternalCastlingMetadata();
         TestRejectedSuggestions();
         TestThrowingDiagnostics();
+        TestPromotionFlow();
+        TestPromotionImages();
+        TestPacing();
+        TestTimingSettings(args.FirstOrDefault());
         var inputType = typeof(OverlayForm).Assembly.GetType("ChessKit.WindowsAutoMoveInput+MouseInputEvent")!;
         Check(Marshal.SizeOf(inputType) == 40, "Win64 INPUT layout is not 40 bytes");
         Console.WriteLine($"PASS: {_checks} auto-move checks (fake input; no mouse events sent)");
@@ -37,6 +127,89 @@ internal static class Program
     {
         if (!condition) throw new InvalidOperationException(message);
         _checks++;
+    }
+
+    private static void TestOverlayOrdering()
+    {
+        using var form = new OverlayForm();
+        form.Region = new Region(Rectangle.Empty);
+        var rect = Observation().BoardBounds;
+        var list = (List<MoveArrow>)typeof(OverlayForm).GetField("_arrows", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(form)!;
+        int gen = 0;
+        foreach (var mode in new[] { MoveDisplayMode.Arrows, MoveDisplayMode.Pixels })
+        {
+            form.SetMoveDisplayMode(mode);
+            List<MoveArrow> old = [new() { FromFile = 4, FromRank = 1, ToFile = 4, ToRank = 3, Strength = 1 }];
+            List<MoveArrow> fresh = [new() { FromFile = 4, FromRank = 6, ToFile = 4, ToRank = 4, Strength = 1 }];
+            form.ShowMoveArrows(rect, old, ++gen);
+            form.HideArrows(++gen, false);
+            form.ShowMoveArrows(rect, old, gen - 1);
+            Check(list.Count == 0, "Previous generation repainted after hide");
+            form.ShowMoveArrows(rect, old, gen);
+            Check(list.Count == 0, "Same generation repainted after hide");
+            form.ShowMoveArrows(rect, fresh, ++gen);
+            form.HideArrows(gen - 1, false);
+            Check(list.Single().FromRank == 6, "Late hide removed a newer move");
+        }
+    }
+
+    private static void TestPrimaryMoveIdentity()
+    {
+        var same = App.GetMethod("SamePrimaryMove", BindingFlags.NonPublic | BindingFlags.Static)!
+            .CreateDelegate<Func<List<MoveArrow>, List<MoveArrow>, bool>>();
+        var a = new MoveArrow { FromFile = 4, FromRank = 6, ToFile = 4, ToRank = 7, PromotionPiece = 'q', MovingSide = 'w', Strength = 1 };
+        var b = new MoveArrow { FromFile = 4, FromRank = 6, ToFile = 4, ToRank = 7, PromotionPiece = 'q', MovingSide = 'w', Strength = 1, Depth = 12 };
+        Check(same([a], [new MoveArrow { Strength = 2 }, b]), "Depth/secondary repaint changed primary");
+        b.IsFlipped = true;
+        Check(!same([a], [b]), "Flip ignored");
+        b.IsFlipped = false;
+        b.MovingSide = 'b';
+        Check(!same([a], [b]), "Side ignored");
+        b.MovingSide = 'w';
+        b.PromotionPiece = 'n';
+        Check(!same([a], [b]), "Underpromotion ignored");
+        b.PromotionPiece = 'q';
+        b.ToFile = 5;
+        Check(!same([a], [b]), "Changed destination ignored");
+    }
+
+    private static void TestPredictionRules()
+    {
+        var same = App.GetMethod("SameLegalPosition", BindingFlags.NonPublic | BindingFlags.Static)!
+            .CreateDelegate<Func<string, string, bool>>();
+        const string noCapture = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
+        const string captureWhite = "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 2";
+        const string captureBlack = "4k3/8/8/8/Pp6/8/8/4K3 b - a3 0 2";
+        Check(same(noCapture, noCapture.Replace("e3", "-")), "Non-capturable EP caused a miss");
+        Check(!same(captureWhite, captureWhite.Replace("d6", "-")), "White EP ignored");
+        Check(!same(captureBlack.Replace("a3", "-"), captureBlack), "Black EP ignored");
+        Check(!same(Start, Start.Replace("KQkq", "KQ")), "Castling rights ignored");
+        Check(!same(Start, Start.Replace(" w ", " b ")), "Wrong turn accepted");
+        Check(!same("", ""), "Empty positions accepted");
+    }
+
+    private static void TestTerminalProbe()
+    {
+        var terminal = App.GetMethod("IsTerminalExternalPosition", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var turn = App.GetProperty("_inferredSideToMove", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var previous = turn.GetValue(null);
+        try
+        {
+            const string mate = "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1";
+            const string stale = "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1";
+            turn.SetValue(null, 'b');
+            foreach (string fen in new[] { mate, stale, mate })
+            {
+                object?[] first = [fen, null];
+                object?[] repeat = [fen, null];
+                Check((bool)terminal.Invoke(null, first)! && (bool)terminal.Invoke(null, repeat)! &&
+                    Equals(first[1], repeat[1]), "Terminal probe did not preserve the position outcome");
+            }
+            turn.SetValue(null, 'w');
+            Check(!(bool)terminal.Invoke(null, [Start, null])!, "Starting board inherited a terminal result");
+            Check(!(bool)terminal.Invoke(null, [stale.Replace(" b ", " w "), null])!, "Turn change inherited a terminal result");
+        }
+        finally { turn.SetValue(null, previous); }
     }
 
     private static void TestThrowingDiagnostics()
@@ -135,9 +308,6 @@ internal static class Program
         timeout.Tick(obs, Now.AddSeconds(6));
         Check(timeoutInput.Clicks.Count == 2, "Timed-out move retried after toggling");
 
-        var (promotion, promotionInput) = Create();
-        StartClick(promotion, Observation("4k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7a8q"));
-        Check(!promotion.Enabled && promotionInput.Clicks.Count == 0, "Unknown promotion UI received clicks");
         var (illegal, illegalInput) = Create();
         StartClick(illegal, Observation(move: "e2e5"));
         Check(illegal.Enabled && illegalInput.Clicks.Count == 0, "Illegal engine move simulated / disarmed Auto Move");
@@ -807,6 +977,16 @@ internal static class Program
     private sealed class FakeInput : IAutoMoveInput
     {
         public readonly List<Point> Clicks = new();
+        public readonly List<Point> Travel = new();
+        public Point? Picker;
+        public Point? FindPromotionChoice(AutoMoveObservation observation, Point destination) => Picker;
+        public bool TryMovePointer(AutoMoveObservation observation, Point point)
+        {
+            if (!Ready) return false;
+            Travel.Add(point);
+            CursorPosition = point;
+            return true;
+        }
         public bool Ready = true;
         public bool FailClick;
         public bool RequiresManualRecovery { get; set; }

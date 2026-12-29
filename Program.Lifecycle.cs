@@ -1014,7 +1014,7 @@ partial class Program
                     : "Can't reach the analysis server — check your connection";
             }
 
-            return "Initializing…";
+            return "Waiting for board";
         }
 
         // Engine is up with a position. Anything else (waiting for the opponent's

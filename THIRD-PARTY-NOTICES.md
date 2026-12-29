@@ -19,6 +19,13 @@ texts are in the [`LICENSES/`](LICENSES) directory.
   original SVGs, included in this repository at
   [`Assets/AnalysisBoardPieces/source/`](Assets/AnalysisBoardPieces/source).
 
+### Studio fonts
+
+- Nunito: SIL Open Font License 1.1. See `Assets/Type/OFL.txt`.
+- ChessKit Figurines: converted from the Lichess chess notation font. See
+  `Assets/Notation/notation-gpl.txt` for credit and terms (GPL 2 or later),
+  and `Assets/Notation/lichess-chess.sfd` for the editable source.
+
 ### Stockfish 19 (chess engine)
 
 - File: `engines/stockfish-windows-x86-64-universal.exe` — included in the **Windows
@@ -73,10 +80,18 @@ MIT licensed.
 
 ## Data
 
-### Opening names — `Assets/lichess_openings/*.tsv`
+### Opening names — `Assets/lichess_openings/a.tsv` through `e.tsv`
 
 - From lichess-org/chess-openings: <https://github.com/lichess-org/chess-openings>
 - License: **CC0 1.0 Universal** (public domain dedication).
+
+### Coach samples and position index
+
+The coach.tsv and decisions.zip data are derived from Lichess broadcasts
+(January 2025 through November 2026), <https://database.lichess.org/>.
+ChessKit filtered, aggregated and indexed the records. The derived datasets
+are distributed under CC BY-SA 4.0: <https://creativecommons.org/licenses/by-sa/4.0/>.
+See docs/AnalysisBoardCoach.md and tools/ in the client source for methodology.
 
 ---
 

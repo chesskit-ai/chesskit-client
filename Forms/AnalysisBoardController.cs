@@ -316,7 +316,7 @@ namespace ChessKit
                 return;
             }
 
-            if (!_ensureLicensedFeatureAvailable("analysis board engine analysis", true))
+            if (!_ensureLicensedFeatureAvailable("Studio engine analysis", true))
             {
                 _analysisBoardAnalysisEnabled = false;
                 SetAnalysisBoardAnalysisStatus("License verification required.");
@@ -598,14 +598,16 @@ namespace ChessKit
                 apply();
         }
 
-        public async Task<GameAnalysisWindowData> AnalyzeGameAsync(GameAnalysisRequest request, int requestedDepth, IProgress<GameAnalysisProgress> progress)
+        public async Task<GameAnalysisWindowData> AnalyzeGameAsync(GameAnalysisRequest request, int requestedDepth,
+            IProgress<GameAnalysisProgress> progress, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!_ensureLicensedFeatureAvailable("game analysis", true))
                 throw new InvalidOperationException("License verification is required before running game analysis.");
 
             string enginePath = _analysisBoardEnginePath;
             if (string.IsNullOrWhiteSpace(enginePath) || !_isUsableEnginePath(enginePath))
-                throw new InvalidOperationException("Select a valid Analysis Board engine before running game analysis.");
+                throw new InvalidOperationException("Select a valid Studio engine before running game analysis.");
 
             int depth = BuildLimits.ClampDepth(requestedDepth);
             int thinkTimeMs = depth <= 0 ? 35 : Math.Max(250, depth * 30);
@@ -618,7 +620,9 @@ namespace ChessKit
                     pliesUsed: movesToAnalyze.Count,
                     plyLimit: BuildLimits.GameAnalysisPlyLimit);
             }
-            var (openingBoundaryIndex, endgameBoundaryIndex) = ComputePhaseBoundaries(movesToAnalyze);
+            string engineName = _analysisBoardEngineName;
+            int threads = _analysisBoardEngineThreads;
+            int hash = _analysisBoardEngineHashMb;
 
             using var engine = new UCIEngine(enginePath)
             {
@@ -629,27 +633,33 @@ namespace ChessKit
 
             if (!await engine.StartAsync())
             {
-                string failureMessage = _getEngineFailureMessage(engine, $"Could not start {_analysisBoardEngineName}.");
+                cancellationToken.ThrowIfCancellationRequested();
+                string failureMessage = _getEngineFailureMessage(engine, $"Could not start {engineName}.");
                 if (_isPrivateEngineStartupBlocked(enginePath, failureMessage))
                     _showPrivateEngineLicenseNotice(failureMessage);
                 throw new InvalidOperationException(failureMessage);
             }
 
-            await engine.SendCommandAsync($"setoption name Threads value {_analysisBoardEngineThreads}");
-            await engine.SendCommandAsync($"setoption name Hash value {_analysisBoardEngineHashMb}");
+            // Keep book lookup, position reconstruction and per-ply summaries off the UI thread.
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            cancellationToken.ThrowIfCancellationRequested();
+            await engine.SendCommandAsync($"setoption name Threads value {threads}");
+            await engine.SendCommandAsync($"setoption name Hash value {hash}");
             await engine.SendCommandAsync("setoption name MultiPV value 1");
 
+            var (openingBoundaryIndex, endgameBoundaryIndex) = ReviewInsights.Divide(movesToAnalyze);
             var fenEvaluations = new Dictionary<string, BestMoveResult>(StringComparer.Ordinal);
             var moveResults = new List<GameAnalysisMoveResult>();
             var bookPlyIndexes = BuildBookPlyIndexSet(movesToAnalyze);
             int totalMoves = Math.Max(1, movesToAnalyze.Count);
             for (int index = 0; index < movesToAnalyze.Count; index++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 GameAnalysisMoveInput move = movesToAnalyze[index];
                 if (!fenEvaluations.ContainsKey(move.FenBefore))
-                    fenEvaluations[move.FenBefore] = await AnalyzeFenForGameAsync(engine, move.FenBefore, thinkTimeMs, depth);
+                    fenEvaluations[move.FenBefore] = await AnalyzeFenForGameAsync(engine, move.FenBefore, thinkTimeMs, depth, cancellationToken);
                 if (!fenEvaluations.ContainsKey(move.FenAfter))
-                    fenEvaluations[move.FenAfter] = await AnalyzeFenForGameAsync(engine, move.FenAfter, thinkTimeMs, depth);
+                    fenEvaluations[move.FenAfter] = await AnalyzeFenForGameAsync(engine, move.FenAfter, thinkTimeMs, depth, cancellationToken);
 
                 BestMoveResult beforeResult = fenEvaluations[move.FenBefore];
                 BestMoveResult afterResult = fenEvaluations[move.FenAfter];
@@ -657,13 +667,15 @@ namespace ChessKit
                 var beforeScore = ExtractScore(beforeResult);
                 var afterScore = ExtractScore(afterResult);
                 double evalAfterForMover = -afterScore.Eval;
-                double loss = Math.Max(0, beforeScore.Eval - evalAfterForMover);
-                int lossCp = (int)Math.Round(loss * 100.0);
                 string bestMoveSan = ResolveBestMoveSan(move.FenBefore, beforeResult.BestMove);
-
-                string classification = bookPlyIndexes.Contains(move.PlyIndex)
-                    ? "Book"
-                    : ClassifyMove(lossCp, beforeScore.Eval, evalAfterForMover, move.MoveText, bestMoveSan);
+                bool best = bestMoveSan != "-" && NormalizeReviewMove(move.MoveText) == NormalizeReviewMove(bestMoveSan);
+                // A fresh search can move the score even on the first choice.
+                // Keep both evaluations, but don't charge that drift to the player.
+                int lossCp = best || move.MoveText.EndsWith('#') ? 0 : (int)Math.Round(100 * Math.Max(0, Math.Clamp(beforeScore.Eval, -10, 10)
+                    - Math.Clamp(evalAfterForMover, -10, 10)));
+                string classification = ReviewScoring.Classify(beforeScore.Eval, evalAfterForMover,
+                    beforeScore.IsMate, afterScore.IsMate, best, bookPlyIndexes.Contains(move.PlyIndex),
+                    move.MoveText.EndsWith('#'));
 
                 moveResults.Add(new GameAnalysisMoveResult
                 {
@@ -674,29 +686,39 @@ namespace ChessKit
                     FenBefore = move.FenBefore,
                     FenAfter = move.FenAfter,
                     BestMove = bestMoveSan,
+                    ReviewLine = beforeResult.Variations.OrderBy(v => v.Rank).FirstOrDefault()?.Moves.Take(5).ToArray() ?? [],
+                    ReplyLine = afterResult.Variations.OrderBy(v => v.Rank).FirstOrDefault()?.Moves.Take(4).ToArray() ?? [],
                     EvalBefore = beforeScore.Eval,
                     EvalAfterForMover = evalAfterForMover,
+                    MateAfterForMover = -afterScore.MateIn,
                     Loss = lossCp,
                     Classification = classification,
                     Depth = beforeResult.AnalysisDepth,
                     IsMateScore = beforeScore.IsMate,
                     MateIn = beforeScore.MateIn
                 });
+                var root = ChessBoard.LoadFromFen(move.FenBefore);
+                bool inCheck = move.IsWhiteMove ? root.WhiteKingChecked : root.BlackKingChecked;
+                var pv = moveResults[^1].ReviewLine;
+                var reply = pv.Length >= 2 ? AnalysisBoardForm.ReplySan(root, pv) : "";
+                moveResults[^1].Topics = ReviewInsights.Topics(moveResults[^1], inCheck, reply);
 
+                var accuracy = ReviewScoring.GameAccuracy(moveResults);
                 progress.Report(new GameAnalysisProgress
                 {
                     MoveResults = moveResults.ToList(),
-                    WhiteSummary = BuildGameAnalysisSummary(request.WhiteName, moveResults.Where(m => m.IsWhiteMove).ToList()),
-                    BlackSummary = BuildGameAnalysisSummary(request.BlackName, moveResults.Where(m => !m.IsWhiteMove).ToList()),
-                    StatusText = $"Analyzing move {index + 1}/{totalMoves} with {_analysisBoardEngineName}...",
+                    WhiteSummary = BuildGameAnalysisSummary(request.WhiteName, moveResults.Where(m => m.IsWhiteMove).ToList(), accuracy.White),
+                    BlackSummary = BuildGameAnalysisSummary(request.BlackName, moveResults.Where(m => !m.IsWhiteMove).ToList(), accuracy.Black),
+                    StatusText = $"Analyzing move {index + 1}/{totalMoves} with {engineName}...",
                     ProgressPercent = (int)Math.Round(((index + 1) / (double)totalMoves) * 100.0),
                     OpeningBoundaryIndex = openingBoundaryIndex,
                     EndgameBoundaryIndex = endgameBoundaryIndex
                 });
             }
 
-            GameAnalysisSummary whiteSummary = BuildGameAnalysisSummary(request.WhiteName, moveResults.Where(m => m.IsWhiteMove).ToList());
-            GameAnalysisSummary blackSummary = BuildGameAnalysisSummary(request.BlackName, moveResults.Where(m => !m.IsWhiteMove).ToList());
+            var finalAccuracy = ReviewScoring.GameAccuracy(moveResults);
+            GameAnalysisSummary whiteSummary = BuildGameAnalysisSummary(request.WhiteName, moveResults.Where(m => m.IsWhiteMove).ToList(), finalAccuracy.White);
+            GameAnalysisSummary blackSummary = BuildGameAnalysisSummary(request.BlackName, moveResults.Where(m => !m.IsWhiteMove).ToList(), finalAccuracy.Black);
             string annotatedPgn = BuildLimits.AllowAnnotatedPgnExport ? BuildAnnotatedPgn(request, moveResults) : string.Empty;
 
             return new GameAnalysisWindowData
@@ -706,15 +728,17 @@ namespace ChessKit
                 BlackSummary = blackSummary,
                 AnnotatedPgn = annotatedPgn,
                 StatusText = movesToAnalyze.Count < request.Moves.Count
-                    ? $"Free Edition analysis complete: first {Math.Ceiling(movesToAnalyze.Count / 2.0).ToString(CultureInfo.InvariantCulture)} full moves with {_analysisBoardEngineName} at depth {depth.ToString(CultureInfo.InvariantCulture)}."
-                    : $"Analysis complete with {_analysisBoardEngineName} at depth {depth.ToString(CultureInfo.InvariantCulture)}.",
+                    ? $"Free Edition analysis complete: first {Math.Ceiling(movesToAnalyze.Count / 2.0).ToString(CultureInfo.InvariantCulture)} full moves with {engineName} at depth {depth.ToString(CultureInfo.InvariantCulture)}."
+                    : $"Analysis complete with {engineName} at depth {depth.ToString(CultureInfo.InvariantCulture)}.",
                 OpeningBoundaryIndex = openingBoundaryIndex,
                 EndgameBoundaryIndex = endgameBoundaryIndex
             };
         }
 
-        private async Task<BestMoveResult> AnalyzeFenForGameAsync(UCIEngine engine, string fen, int thinkTimeMs, int depth)
+        private static async Task<BestMoveResult> AnalyzeFenForGameAsync(UCIEngine engine, string fen, int thinkTimeMs,
+            int depth, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 ChessBoard board = ChessBoard.LoadFromFen(fen, AutoEndgameRules.All);
@@ -729,15 +753,10 @@ namespace ChessKit
                 // Fall through to engine analysis if terminal probing fails.
             }
 
-            BestMoveResult result = await engine.GetBestMoveAsync(fen, thinkTimeMs, depth);
+            BestMoveResult result = await engine.GetBestMoveAsync(fen, thinkTimeMs, depth, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             if (!result.Success)
-                return new BestMoveResult
-                {
-                    Success = true,
-                    BestMove = result.BestMove,
-                    AnalysisDepth = depth,
-                    Variations = result.Variations
-                };
+                throw new InvalidOperationException("The engine could not evaluate this position. Please retry the review.");
 
             return result;
         }
@@ -775,14 +794,14 @@ namespace ChessKit
 
         private static (double Eval, bool IsMate, int? MateIn) ExtractScore(BestMoveResult result)
         {
-            MoveVariation? best = result.Variations.OrderBy(v => v.Rank).FirstOrDefault();
-            if (best == null)
-                return (0, false, null);
+            MoveVariation? best = result.Variations.FirstOrDefault(v => v.Rank == 1);
+            if (best == null || best.ScoreUnavailable || !double.IsFinite(best.Score))
+                throw new InvalidOperationException("The engine returned no evaluation. Try a different engine or depth.");
 
             if (string.Equals(best.ScoreType, "mate", StringComparison.OrdinalIgnoreCase))
             {
-                int mateIn = best.MateIn ?? 0;
-                double eval = mateIn >= 0 ? 100.0 : -100.0;
+                int mateIn = best.MateIn ?? throw new InvalidOperationException("The engine returned an incomplete mate score.");
+                double eval = mateIn > 0 ? 100.0 : -100.0;
                 return (eval, true, mateIn);
             }
 
@@ -824,29 +843,10 @@ namespace ChessKit
             return $"{file}{rank}";
         }
 
-        private static string ClassifyMove(int lossCp, double evalBeforeForMover, double evalAfterForMover, string playedMove, string bestMove)
-        {
-            if (lossCp < 10)
-                return "Best";
-            if (lossCp < 25)
-                return "Good";
-            if (lossCp < 50)
-                return "Ok";
-
-            if (IsMissedChance(lossCp, evalBeforeForMover, evalAfterForMover, playedMove, bestMove))
-                return "Miss";
-
-            if (lossCp < 90)
-                return "Inaccuracy";
-            if (lossCp < 180)
-                return "Mistake";
-            return "Blunder";
-        }
-
         private static HashSet<int> BuildBookPlyIndexSet(List<GameAnalysisMoveInput> moves)
         {
             var bookPlyIndexes = new HashSet<int>();
-            if (moves.Count == 0)
+            if (moves.Count == 0 || moves[0].FenBefore != ChessNotation.InitialFen)
                 return bookPlyIndexes;
 
             var played = new List<string>();
@@ -976,26 +976,7 @@ namespace ChessKit
 
         private sealed record GameAnalysisOpeningLine(List<string> Moves);
 
-        private static bool IsMissedChance(int lossCp, double evalBeforeForMover, double evalAfterForMover, string playedMove, string bestMove)
-        {
-            if (lossCp < 80)
-                return false;
-
-            if (evalBeforeForMover < 1.5)
-                return false;
-
-            if (evalAfterForMover <= -1.0)
-                return false;
-
-            if (string.IsNullOrWhiteSpace(bestMove) || bestMove == "-")
-                return false;
-
-            string played = NormalizeMoveForMissComparison(playedMove);
-            string best = NormalizeMoveForMissComparison(bestMove);
-            return !string.Equals(played, best, StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static string NormalizeMoveForMissComparison(string move)
+        private static string NormalizeReviewMove(string move)
         {
             if (string.IsNullOrWhiteSpace(move))
                 return string.Empty;
@@ -1008,26 +989,10 @@ namespace ChessKit
             return normalized;
         }
 
-        private static GameAnalysisSummary BuildGameAnalysisSummary(string sideName, List<GameAnalysisMoveResult> moves)
+        private static GameAnalysisSummary BuildGameAnalysisSummary(string sideName, List<GameAnalysisMoveResult> moves, double accuracy)
         {
-            if (moves.Count == 0)
-            {
-                return new GameAnalysisSummary
-                {
-                    SideName = sideName,
-                    Accuracy = 100
-                };
-            }
-
-            List<GameAnalysisMoveResult> scoredMoves = moves
-                .Where(m => !string.Equals(m.Classification, "Book", StringComparison.Ordinal))
-                .ToList();
-            double averageLoss = scoredMoves.Count == 0
-                ? 0
-                : scoredMoves.Average(m => Math.Max(0, m.Loss));
-            double accuracy = scoredMoves.Count == 0
-                ? 100
-                : scoredMoves.Average(m => 100.0 * Math.Exp(-Math.Max(0, m.Loss) / 145.0));
+            // Include every capped score pair (Lichess AccuracyCP).
+            double? averageLoss = moves.Average(m => (double?)Math.Max(0, m.Loss));
 
             return new GameAnalysisSummary
             {
@@ -1040,34 +1005,38 @@ namespace ChessKit
                 Inaccuracies = moves.Count(m => string.Equals(m.Classification, "Inaccuracy", StringComparison.Ordinal)),
                 Mistakes = moves.Count(m => string.Equals(m.Classification, "Mistake", StringComparison.Ordinal)),
                 Blunders = moves.Count(m => string.Equals(m.Classification, "Blunder", StringComparison.Ordinal)),
-                AverageCentipawnLoss = averageLoss,
+                AverageCentipawnLoss = averageLoss ?? 0,
+                HasCentipawnLoss = averageLoss.HasValue,
                 Accuracy = accuracy
             };
         }
 
         private static string BuildAnnotatedPgn(GameAnalysisRequest request, List<GameAnalysisMoveResult> results)
         {
+            if(request.StudyPgn is {} pgn)
+                return AnalysisBoardForm.AnnotateStudy(pgn,request.StudyPath,results.Select(BuildMoveComment));
             string normalizedResult = NormalizePgnResultForAnalysis(request.Result);
             var builder = new StringBuilder();
             builder.AppendLine("[Event \"Chess Kit Game Analysis\"]");
-            builder.AppendLine("[Site \"Chess Kit Analysis Board\"]");
+            builder.AppendLine("[Site \"ChessKit Studio\"]");
             builder.AppendLine($"[Date \"{DateTime.UtcNow:yyyy.MM.dd}\"]");
             builder.AppendLine($"[White \"{EscapePgnHeaderForAnalysis(request.WhiteName)}\"]");
             builder.AppendLine($"[Black \"{EscapePgnHeaderForAnalysis(request.BlackName)}\"]");
             builder.AppendLine($"[Result \"{normalizedResult}\"]");
             builder.AppendLine($"[TimeControl \"{EscapePgnHeaderForAnalysis(request.TimeControlKey)}\"]");
+            if(request.WhiteElo>0)builder.AppendLine($"[WhiteElo \"{request.WhiteElo}\"]");
+            if(request.BlackElo>0)builder.AppendLine($"[BlackElo \"{request.BlackElo}\"]");
+            request.WhiteEngine?.Write(builder,true);
+            request.BlackEngine?.Write(builder,false);
+            if (results.Count > 0) ChessNotation.AppendSetup(builder, results[0].FenBefore);
             builder.AppendLine();
 
-            for (int i = 0; i < results.Count; i += 2)
+            for (int i = 0; i < results.Count; i++)
             {
-                GameAnalysisMoveResult white = results[i];
-                builder.Append($"{white.MoveNumber.ToString(CultureInfo.InvariantCulture)}.{white.MoveText} {BuildMoveComment(white)}");
-                if (i + 1 < results.Count)
-                {
-                    GameAnalysisMoveResult black = results[i + 1];
-                    builder.Append($" {black.MoveText} {BuildMoveComment(black)}");
-                }
-                builder.Append(' ');
+                var move = results[i];
+                if (move.IsWhiteMove || i == 0)
+                    builder.Append(move.MoveNumber).Append(move.IsWhiteMove ? "." : "...");
+                builder.Append(move.MoveText).Append(' ').Append(BuildMoveComment(move)).Append(' ');
             }
 
             builder.Append(normalizedResult);
@@ -1076,10 +1045,11 @@ namespace ChessKit
 
         private static string BuildMoveComment(GameAnalysisMoveResult move)
         {
-            string evalText = move.IsMateScore && move.MateIn.HasValue
-                ? $"M{Math.Abs(move.MateIn.Value).ToString(CultureInfo.InvariantCulture)}"
-                : move.EvalBefore.ToString("+0.00;-0.00", CultureInfo.InvariantCulture);
-            return $"{{[%eval {evalText}] [%best {move.BestMove}] [%loss {Math.Max(0, move.Loss).ToString(CultureInfo.InvariantCulture)}] [%class {move.Classification}]}}";
+            string evalText = move.MateAfterForMover is int mate
+                ? "#" + (mate * (move.IsWhiteMove ? 1 : -1)).ToString(CultureInfo.InvariantCulture)
+                : (move.EvalAfterForMover * (move.IsWhiteMove ? 1 : -1)).ToString("+0.00;-0.00;0.00", CultureInfo.InvariantCulture);
+            string loss = $"[%loss {Math.Max(0, move.Loss).ToString(CultureInfo.InvariantCulture)}] ";
+            return $"{{[%eval {evalText}] [%best {move.BestMove}] {loss}[%class {move.Classification}]}}";
         }
 
         private static string NormalizePgnResultForAnalysis(string result)
@@ -1097,65 +1067,6 @@ namespace ChessKit
         private static string EscapePgnHeaderForAnalysis(string text)
         {
             return (text ?? string.Empty).Replace("\\", "\\\\").Replace("\"", "\\\"");
-        }
-
-        private static (int OpeningBoundaryIndex, int EndgameBoundaryIndex) ComputePhaseBoundaries(List<GameAnalysisMoveInput> moves)
-        {
-            int openingBoundaryIndex = Math.Min(Math.Max(10, moves.Count / 3), Math.Max(1, moves.Count - 1));
-            int endgameBoundaryIndex = -1;
-
-            for (int i = 0; i < moves.Count; i++)
-            {
-                if (IsEndgameFen(moves[i].FenAfter))
-                {
-                    endgameBoundaryIndex = i + 1;
-                    break;
-                }
-            }
-
-            if (endgameBoundaryIndex > 0 && endgameBoundaryIndex <= openingBoundaryIndex + 2)
-                endgameBoundaryIndex = -1;
-
-            return (openingBoundaryIndex, endgameBoundaryIndex);
-        }
-
-        private static bool IsEndgameFen(string fen)
-        {
-            if (string.IsNullOrWhiteSpace(fen))
-                return false;
-
-            string board = fen.Split(' ')[0];
-            int totalPieces = 0;
-            int queens = 0;
-            int rooks = 0;
-            int bishops = 0;
-            int knights = 0;
-
-            foreach (char c in board)
-            {
-                if (!char.IsLetter(c))
-                    continue;
-
-                totalPieces++;
-                switch (char.ToLowerInvariant(c))
-                {
-                    case 'q': queens++; break;
-                    case 'r': rooks++; break;
-                    case 'b': bishops++; break;
-                    case 'n': knights++; break;
-                }
-            }
-
-            if (totalPieces <= 8)
-                return true;
-            if (queens == 0 && rooks == 0 && bishops + knights <= 4 && totalPieces <= 12)
-                return true;
-            if (queens == 0 && rooks <= 2 && bishops + knights <= 2 && totalPieces <= 10)
-                return true;
-            if (queens <= 1 && rooks == 0 && bishops + knights <= 1 && totalPieces <= 10)
-                return true;
-
-            return false;
         }
 
         public void HandleAnalysisBoardMatchCommandRequested(AnalysisBoardMatchCommandType command)
@@ -1455,7 +1366,7 @@ namespace ChessKit
                         _analysisBoardMatchWhiteEngineName,
                         _analysisBoardMatchBlackEngineName,
                         moveSuffix ?? status,
-                        _analysisBoardMatchTimeControlKey);
+                        StudioClock.Match(_analysisBoardMatchTimeControlKey)?.Tag??_analysisBoardMatchTimeControlKey);
                     form.ClearAnalysisArrows();
                     form.ClearAnalysisVariations();
                 }
@@ -1635,6 +1546,7 @@ namespace ChessKit
 
         private async Task PlayAnalysisBoardMatchMoveAsync(string fen, char sideToMove, int sessionVersion)
         {
+            int completedMove=0;
             try
             {
                 var engine = await EnsureAnalysisBoardMatchEngineAsync(sideToMove == 'w');
@@ -1708,6 +1620,8 @@ namespace ChessKit
                 }
 
                 await ShowAnalysisBoardMatchMovePreviewAsync(fen, sideToMove, result, sessionVersion);
+                if (!_analysisBoardMatchRunning || _analysisBoardMatchPaused || sessionVersion!=_analysisBoardMatchSessionVersion)
+                    return;
 
                 var previewForm = _analysisBoardForm();
                 bool applied = false;
@@ -1729,6 +1643,7 @@ namespace ChessKit
                     return;
                 }
 
+                completedMove=gamePly/2+1;
                 if (_tryGetStoredAnalysisBoardSnapshot(out var afterMoveSnapshot) && !string.IsNullOrWhiteSpace(afterMoveSnapshot.Fen))
                 {
                     _ = ShowAnalysisBoardMatchPositionPreviewAsync(afterMoveSnapshot.Fen, sessionVersion);
@@ -1744,14 +1659,14 @@ namespace ChessKit
             {
                 if (sessionVersion == _analysisBoardMatchSessionVersion)
                 {
-                    CommitAnalysisBoardMatchClock(sideToMove);
+                    CommitAnalysisBoardMatchClock(sideToMove,completedMove);
                     _analysisBoardMatchMoveInProgress = false;
                     UpdateAnalysisBoardMatchDisplay();
                 }
             }
         }
 
-        private void CommitAnalysisBoardMatchClock(char sideToMove)
+        private void CommitAnalysisBoardMatchClock(char sideToMove,int completedMove=0)
         {
             DateTime nowUtc = DateTime.UtcNow;
             if (_analysisBoardMatchTurnStartedUtc != DateTime.MinValue)
@@ -1763,6 +1678,13 @@ namespace ChessKit
                     _analysisBoardMatchBlackRemainingMs = Math.Max(0, _analysisBoardMatchBlackRemainingMs - elapsedMs);
             }
 
+            if(completedMove>0 && StudioClock.Match(_analysisBoardMatchTimeControlKey) is { } clock)
+            {
+                long extra=clock.Extra(completedMove)*1000L;
+                if(sideToMove=='w' && _analysisBoardMatchWhiteRemainingMs>0)_analysisBoardMatchWhiteRemainingMs+=extra;
+                if(sideToMove=='b' && _analysisBoardMatchBlackRemainingMs>0)_analysisBoardMatchBlackRemainingMs+=extra;
+                _analysisBoardMatchTurnColor=sideToMove=='w'?'b':'w';
+            }
             _analysisBoardMatchTurnStartedUtc = nowUtc;
         }
 
@@ -2514,7 +2436,7 @@ namespace ChessKit
 
         public void TryQueueAnalysisBoardAnalysis(int sessionVersion)
         {
-            if (!_ensureLicensedFeatureAvailable("analysis board engine analysis", false))
+            if (!_ensureLicensedFeatureAvailable("Studio engine analysis", false))
             {
                 SetAnalysisBoardAnalysisStatus("License verification required.");
                 return;
@@ -2531,7 +2453,7 @@ namespace ChessKit
 
             if (!_tryGetActiveAnalysisBoardSnapshot(out var snapshot))
             {
-                SetAnalysisBoardAnalysisStatus("Show the analysis board to analyze.");
+                SetAnalysisBoardAnalysisStatus("Open Studio to analyze.");
                 return;
             }
 

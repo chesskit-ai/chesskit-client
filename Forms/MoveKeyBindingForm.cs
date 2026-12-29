@@ -7,8 +7,8 @@ namespace ChessKit
 
         public MoveKeyBindingForm(HotkeyBindings bindings)
         {
-            Text = "Semi Auto Move Key";
-            ShowIcon = false;
+            Text = "ChessKit  |  Move key";
+            StudioVisual.Apply(this,StudioVisual.Board,IconRenderer.Paths.Keyboard);
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.CenterParent;
@@ -17,9 +17,9 @@ namespace ChessKit
             MinimizeBox = false;
             AutoScaleMode = AutoScaleMode.Dpi;
             ClientSize = new Size(400, 190);
-            BackColor = Color.FromArgb(24, 24, 27);
+            BackColor = Color.FromArgb(19,21,25);
             ForeColor = Color.White;
-            Font = new Font("Segoe UI", 10f);
+            Font = new Font("Segoe UI Semibold", 10f);
 
             Controls.Add(new Label { Text = "Move key", Bounds = new Rectangle(20, 16, 360, 24) });
             var status = new Label { Bounds = new Rectangle(20, 88, 360, 40),
@@ -29,10 +29,10 @@ namespace ChessKit
                 Enum.GetValues<HotkeyCommand>().Any(c => c != HotkeyCommand.PlayAutoMove && snapshot.GetKey(c) == key)
                     ? $"{HotkeyBindings.KeyDisplayName(key)} is already assigned." : null)
             { Bounds = new Rectangle(20, 46, 360, 32), Font = new Font("Segoe UI", 12f) };
-            var save = new Button { Text = "Save", DialogResult = DialogResult.OK,
+            var save = new AnalysisBoardForm.StudioButton { Text = "Save", DialogResult = DialogResult.OK,
                 Bounds = new Rectangle(284, 136, 96, 34), FlatStyle = FlatStyle.Flat,
-                BackColor = Color.FromArgb(55, 105, 155), ForeColor = Color.White };
-            var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel,
+                BackColor = StudioVisual.Board, ForeColor = BackColor };
+            var cancel = new AnalysisBoardForm.StudioButton { Text = "Cancel", DialogResult = DialogResult.Cancel, BackColor=Color.FromArgb(42,48,58),
                 Bounds = new Rectangle(180, 136, 96, 34), FlatStyle = FlatStyle.Flat };
             _keyBox.ValidationFailed += message => { status.Text = message; status.ForeColor = Color.FromArgb(255, 130, 130); save.Enabled = false; };
             _keyBox.BindingChanged += () => { status.Text = ""; save.Enabled = true; };

@@ -53,7 +53,7 @@ namespace ChessKit
         ResetScore
     }
 
-    public sealed class AnalysisBoardForm : Form
+    public sealed partial class AnalysisBoardForm : Form
     {
         private sealed class HistoryEntry
         {
@@ -61,14 +61,7 @@ namespace ChessKit
             public string MoveText { get; init; } = "";
             public Position? LastMoveFrom { get; init; }
             public Position? LastMoveTo { get; init; }
-        }
-
-        private sealed class VariationLine
-        {
-            public Guid Id { get; init; } = Guid.NewGuid();
-            public int ParentIndex { get; init; }
-            public List<HistoryEntry> Entries { get; init; } = new();
-            public Dictionary<int, GameAnalysisMoveResult> AnalysisByOffset { get; init; } = new();
+            public string? LocalUci { get; init; }
         }
 
         private sealed class ManualBoardArrow
@@ -100,7 +93,6 @@ namespace ChessKit
             public override string ToString() => Label;
         }
 
-        private const double DefaultWindowScreenRatio = 0.80;
         private const int InfiniteDepthSliderValue = 31;
         private const string PieceAssetResourceFolder = ".Assets.AnalysisBoardPieces.";
 
@@ -119,7 +111,7 @@ namespace ChessKit
         private readonly ComboBox _analysisEngineComboBox;
         private readonly Label _analysisDepthLabel;
         private readonly Label _analysisDepthValueLabel;
-        private readonly TrackBar _analysisDepthSlider;
+        private readonly StudioScale _analysisDepthSlider;
         private readonly CheckBox _analysisInfiniteCheckBox;
         private readonly Label _analysisLinesLabel;
         private readonly ComboBox _analysisLinesComboBox;
@@ -150,7 +142,19 @@ namespace ChessKit
         private readonly ContextMenuStrip _matchLengthMenu;
         private readonly ContextMenuStrip _matchGamePgnMenu;
         private readonly TextBox _fenTextBox;
+        private readonly Button _analysisTab, _matchTab, _movesTab, _bookTab;
+        private readonly Control[] _analysisFields, _matchFields;
+        private Button _activeSidebarTab;
+
+        private void SelectSidebarTab(Button tab)
+        {
+            _activeSidebarTab = tab;
+            LayoutControls();
+            Invalidate(_sidebarRect);
+        }
+
         private readonly Label _turnLabel;
+        private readonly Button _moveReplayButton;
         private readonly Label _movesHeaderLabel;
         private readonly DataGridView _movesGrid;
         private readonly Button _jumpStartButton;
@@ -163,12 +167,11 @@ namespace ChessKit
         private readonly System.Windows.Forms.Timer _uiWatchdogTimer;
         private readonly Stopwatch _uiWatchdogStopwatch = new();
 
-        private readonly Color _lightSquare = ColorTranslator.FromHtml("#f0d9b5");
-        private readonly Color _darkSquare = ColorTranslator.FromHtml("#b58863");
-        private readonly Color _highlightSquare = Color.FromArgb(110, 246, 246, 105);
-        private readonly Color _targetHintColor = Color.FromArgb(140, 60, 60, 60);
-        private readonly Color _dragOriginOverlay = Color.FromArgb(88, 22, 24, 28);
-        private readonly Color _dragHoverOverlay = Color.FromArgb(54, 255, 255, 255);
+        private readonly Color _lightSquare = ColorTranslator.FromHtml("#e2e8dd");
+        private readonly Color _darkSquare = ColorTranslator.FromHtml("#709389");
+        private readonly Color _highlightSquare = Color.FromArgb(135, 242, 219, 104);
+        private static readonly Color TargetGreen = Color.FromArgb(77,20,85,30);
+        private static readonly Color SelectedGreen = Color.FromArgb(128,20,85,30);
         private readonly AppSettingsManager _appSettingsManager;
         private readonly EngineManager _analysisEngineManager;
         private readonly FileSystemWatcher _analysisEngineWatcher;
@@ -188,7 +191,7 @@ namespace ChessKit
         private string _mirrorPausedMessage = "";
         private bool _analysisIsBlackPerspective;
         private int _analysisDepth;
-        private string _analysisStatusText = "Select W, B, or W+B to start analysis.";
+        private string _analysisStatusText = "Analysis paused";
         private EngineInfo? _selectedAnalysisEngine;
         private int _analysisTargetDepth = BuildLimits.ClampDepth(12);
         private bool _analysisInfinite;
@@ -218,6 +221,10 @@ namespace ChessKit
         private string _matchScoreLeftLabel = "White";
         private string _matchScoreRightLabel = "Black";
         private readonly List<ArchivedMatchGame> _archivedMatchGames = new();
+        private int _whiteElo, _blackElo;
+        private EngineSeat? _whiteSeat, _blackSeat;
+        private EngineSeat? Seat(bool white)=>_loadedGameMetadataActive ? (white?_whiteSeat:_blackSeat) :
+            (_matchRunning||_matchPaused||IsMatchGameContext()?EngineSeat.Unknown:null);
         private string _loadedGameWhiteName = "White";
         private string _loadedGameBlackName = "Black";
         private string _loadedGameResult = "*";
@@ -251,7 +258,6 @@ namespace ChessKit
         private Position? _rightHoverSquare;
         private readonly List<HistoryEntry> _history = new();
         private readonly Dictionary<int, GameAnalysisMoveResult> _moveAnalysisByPly = new();
-        private readonly Dictionary<int, List<VariationLine>> _variationsByParentIndex = new();
         private int _historyIndex = 0;
         private bool _suppressGridSelection;
         private bool _boardFlipped;
@@ -275,33 +281,24 @@ namespace ChessKit
         public event Action<AnalysisBoardMatchCommandType>? MatchCommandRequested;
         public event Action<GameAnalysisRequest>? GameAnalysisRequested;
 
-        private static readonly (string Label, int Seconds)[] MatchTimeControls =
-        {
-            ("15 sec", 15),
-            ("30 sec", 30),
-            ("1 min", 60),
-            ("3 min", 180),
-            ("5 min", 300),
-            ("10 min", 600),
-            ("15 min", 900),
-            ("30 min", 1800),
-            ("60 min", 3600)
-        };
-
         private static readonly int[] MatchGameLimits =
         {
             0, 1, 2, 4, 6, 8, 10, 12, 20, 30, 50, 100, 250, 500, 1000
         };
 
-        public AnalysisBoardForm()
+        public AnalysisBoardForm() : this(false) { }
+
+        internal AnalysisBoardForm(bool reportMode)
         {
-            Text = "Chess Kit Analysis Board";
+            _reportMode = reportMode;
+            Text = "ChessKit  |  Studio";
             ShowIcon = false;
+            if(!reportMode)StudioVisual.Apply(this,StudioVisual.Board,StudioVisual.Grid);
             StartPosition = FormStartPosition.CenterScreen;
-            MinimumSize = new Size(920, 760);
+            MinimumSize = reportMode ? Size.Empty : new Size(Dpi.Scale(this, 920), Dpi.Scale(this, 760));
             Size = GetDefaultWindowSize(MinimumSize);
             DoubleBuffered = true;
-            BackColor = Color.FromArgb(28, 28, 30);
+            BackColor = Canvas;
             ForeColor = Color.White;
 
             _appSettingsManager = new AppSettingsManager(Path.Combine(AppContext.BaseDirectory, "settings.ini"));
@@ -313,14 +310,15 @@ namespace ChessKit
             _pieceFont = new Font("Segoe UI Symbol", 40, FontStyle.Regular, GraphicsUnit.Pixel);
             _coordFont = new Font("Segoe UI", 8.5f, FontStyle.Bold);
             LoadPieceImages();
-            ApplySavedWindowSize();
+            if (!reportMode) ApplySavedWindowSize();
             _uiWatchdogTimer = new System.Windows.Forms.Timer { Interval = 250 };
             _uiWatchdogTimer.Tick += (_, _) => MonitorUiResponsiveness();
             _uiWatchdogStopwatch.Start();
-            _uiWatchdogTimer.Start();
+            if (!reportMode) _uiWatchdogTimer.Start();
 
             _resetButton = CreateButton("Reset", (_, _) =>
             {
+                if(!CanLeaveStudy())return;
                 ClearLoadedGameMetadata();
                 _board = CreateNewBoard();
                 ClearSelection();
@@ -354,9 +352,9 @@ namespace ChessKit
                 SaveWindowSize();
             });
 
-            _analysisWhiteButton = CreateAnalysisModeButton("W", "WHITE");
-            _analysisBlackButton = CreateAnalysisModeButton("B", "BLACK");
-            _analysisBothButton = CreateAnalysisModeButton("W+B", "BOTH");
+            _analysisWhiteButton = CreateAnalysisModeButton("White", "WHITE");
+            _analysisBlackButton = CreateAnalysisModeButton("Black", "BLACK");
+            _analysisBothButton = CreateAnalysisModeButton("Both", "BOTH");
             _analysisEngineLabel = CreateConfigLabel("Engine");
             _analysisDepthLabel = CreateConfigLabel("Depth");
             _analysisDepthValueLabel = CreateConfigLabel("12");
@@ -467,16 +465,15 @@ namespace ChessKit
             _clipboardMenu = CreateDarkMenu();
             _clipboardMenu.Opening += (_, _) => RefreshClipboardMenu();
 
-            _analysisDepthSlider = new TrackBar
+            _analysisDepthSlider = new StudioScale()
             {
                 Minimum = 0,
                 Maximum = GetAnalysisDepthSliderMaximum(),
-                TickFrequency = 1,
                 SmallChange = 1,
                 LargeChange = 1,
                 AutoSize = false,
                 Height = 28,
-                BackColor = Color.FromArgb(38, 38, 41)
+                BackColor = Surface
             };
             _analysisDepthSlider.ValueChanged += (_, _) =>
             {
@@ -521,10 +518,16 @@ namespace ChessKit
             {
                 Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom,
                 Font = new Font("Consolas", 10f, FontStyle.Regular),
-                BorderStyle = BorderStyle.FixedSingle,
-                BackColor = Color.FromArgb(36, 36, 38),
-                ForeColor = Color.White
+                BorderStyle = BorderStyle.None,
+                BackColor = Canvas,
+                ForeColor = Color.FromArgb(155, 169, 184)
             };
+
+            _coachToggle = CreateButton("Coach", (_, _) => ToggleTutor());
+            _coachToggle.AccessibleName = "Board coach";
+            _tutor = new TutorPane(this);
+            _moveReplayButton = CreateButton("Move replay", (_, _) => OpenMoveReplay());
+            _moveReplayButton.AccessibleName = "Move replay";
 
             _turnLabel = new Label
             {
@@ -559,7 +562,7 @@ namespace ChessKit
                 ReadOnly = true,
                 RowHeadersVisible = false,
                 ScrollBars = ScrollBars.Vertical,
-                SelectionMode = DataGridViewSelectionMode.CellSelect,
+                SelectionMode = DataGridViewSelectionMode.FullRowSelect,
                 GridColor = Color.FromArgb(32, 32, 34),
                 DefaultCellStyle = new DataGridViewCellStyle
                 {
@@ -574,27 +577,16 @@ namespace ChessKit
             _movesGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "No", Width = 68, SortMode = DataGridViewColumnSortMode.NotSortable });
             _movesGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "White", AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, SortMode = DataGridViewColumnSortMode.NotSortable });
             _movesGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Black", AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, SortMode = DataGridViewColumnSortMode.NotSortable });
-            _movesGrid.CellClick += (_, e) =>
-            {
-                if (_suppressGridSelection || e.RowIndex < 0)
-                    return;
-
-                if (_movesGrid.Rows[e.RowIndex].Tag is VariationLine variation)
-                {
-                    PromoteVariationToMainLine(variation);
-                    return;
-                }
-
-                if (e.ColumnIndex < 1)
-                    return;
-
-                if (_movesGrid.Rows[e.RowIndex].Cells[e.ColumnIndex].Tag is int targetHistoryIndex &&
-                    targetHistoryIndex >= 1 && targetHistoryIndex < _history.Count)
-                {
-                    JumpToHistory(targetHistoryIndex);
-                }
+            ChessNotation.Attach(_movesGrid, 1, 1);
+            _movesGrid.CellClick += (_,e)=>{
+                if(e.ColumnIndex==0 && e.RowIndex>=0 && _movesGrid.Rows[e.RowIndex].Tag is StudyNode {Children.Count:>0} n && EditingStudy)
+                    FoldNode(n);
+                else SelectTreeRow(e.RowIndex);
             };
-            _movesGrid.SelectionChanged += (_, _) => ApplyMoveGridSelectionToBoard();
+            _movesGrid.KeyUp += (_,e)=>{
+                if(e.KeyCode is Keys.Up or Keys.Down or Keys.Enter)
+                    SelectTreeRow(_movesGrid.CurrentCell?.RowIndex??-1);
+            };
             _movesGrid.KeyDown += (_, e) =>
             {
                 if (e.KeyCode == Keys.Right)
@@ -634,6 +626,27 @@ namespace ChessKit
             _stepForwardButton = CreateNavButton(">", (_, _) => StepHistory(1));
             _jumpEndButton = CreateNavButton(">>", (_, _) => JumpToHistory(_history.Count - 1));
 
+            _analysisTab = CreateButton("Analysis", (sender, _) => SelectSidebarTab((Button)sender!));
+            _matchTab = CreateButton("Match", (sender, _) => SelectSidebarTab((Button)sender!));
+            _movesTab = CreateButton("Moves", (sender, _) => SelectSidebarTab((Button)sender!));
+            _bookTab = CreateButton("Book", (sender, _) => SelectSidebarTab((Button)sender!));
+            _activeSidebarTab = _analysisTab;
+            _analysisFields =
+            [
+                _analysisWhiteButton, _analysisBlackButton, _analysisBothButton,
+                _analysisEngineLabel, _analysisEngineComboBox, _analysisDepthLabel, _analysisDepthValueLabel,
+                _analysisDepthSlider, _analysisLinesLabel, _analysisLinesComboBox,
+                _analysisThreadsLabel, _analysisThreadsComboBox, _analysisHashLabel, _analysisHashComboBox
+            ];
+            _matchFields =
+            [
+                _matchToggleButton, _matchPauseButton, _matchRestartGameButton, _matchRestartMatchButton,
+                _matchResetScoreButton, _matchCopyGamePgnButton, _matchCopyMatchPgnButton, _matchClearPgnButton,
+                _matchWhiteEngineLabel, _matchWhiteEngineButton, _matchBlackEngineLabel, _matchBlackEngineButton,
+                _matchTimeLabel, _matchTimeButton, _matchLengthLabel, _matchLengthButton
+            ];
+            Controls.AddRange(_analysisFields);
+            Controls.AddRange(_matchFields);
             Controls.AddRange(new Control[]
             {
                 _resetButton,
@@ -643,39 +656,12 @@ namespace ChessKit
                 _mirrorButton,
                 _bookToggleButton,
                 _restoreSizeButton,
-                _analysisWhiteButton,
-                _analysisBlackButton,
-                _analysisBothButton,
-                _analysisEngineLabel,
-                _analysisEngineComboBox,
-                _analysisDepthLabel,
-                _analysisDepthValueLabel,
-                _analysisDepthSlider,
+                _analysisTab, _matchTab, _movesTab, _bookTab,
                 _analysisInfiniteCheckBox,
-                _analysisLinesLabel,
-                _analysisLinesComboBox,
-                _analysisThreadsLabel,
-                _analysisThreadsComboBox,
-                _analysisHashLabel,
-                _analysisHashComboBox,
-                _matchToggleButton,
-                _matchPauseButton,
-                _matchRestartGameButton,
-                _matchRestartMatchButton,
-                _matchResetScoreButton,
-                _matchCopyGamePgnButton,
-                _matchCopyMatchPgnButton,
-                _matchClearPgnButton,
                 _matchAnalyzeGameButton,
-                _matchWhiteEngineLabel,
-                _matchWhiteEngineButton,
-                _matchBlackEngineLabel,
-                _matchBlackEngineButton,
-                _matchTimeLabel,
-                _matchTimeButton,
-                _matchLengthLabel,
-                _matchLengthButton,
+                _coachToggle, _tutor,
                 _turnLabel,
+                _moveReplayButton,
                 _fenTextBox,
                 _movesHeaderLabel,
                 _movesGrid,
@@ -685,13 +671,16 @@ namespace ChessKit
                 _jumpEndButton
             });
 
+            if(!reportMode)InstallStudy();
+            ConfigureStudio();
+            if (!reportMode) InstallPracticeTools();
             Resize += (_, _) =>
             {
                 LayoutControls();
                 EmitSnapshot();
                 Invalidate();
             };
-            ResizeEnd += (_, _) => SaveWindowSize();
+            if (!reportMode) ResizeEnd += (_, _) => SaveWindowSize();
 
             Move += (_, _) => EmitSnapshot();
             Shown += (_, _) =>
@@ -701,11 +690,25 @@ namespace ChessKit
                 EmitSnapshot();
             };
             VisibleChanged += (_, _) => EmitSnapshot();
-            FormClosing += AnalysisBoardForm_FormClosing;
+            if (!reportMode) FormClosing += AnalysisBoardForm_FormClosing;
             MouseDown += AnalysisBoardForm_MouseDown;
             MouseMove += AnalysisBoardForm_MouseMove;
+            MouseLeave += (_,_)=>{ if(_dragHoverSquare.HasValue){_dragHoverSquare=null;Invalidate(_boardRect);} };
             MouseUp += AnalysisBoardForm_MouseUp;
+            MouseCaptureChanged+=(_,_)=>{
+                if(!Capture && _matchHost==null && (_mouseDownOnBoard||_rightMouseDownOnBoard))
+                {
+                    ResetDragState();
+                    ResetRightAnnotationState();
+                    Invalidate(_boardRect);
+                }
+            };
 
+            if (reportMode)
+            {
+                PrepareReportBoard();
+                return;
+            }
             LayoutControls();
             LoadAnalysisSettings();
             RefreshAnalysisEngineList(preserveSelection: true);
@@ -966,6 +969,7 @@ namespace ChessKit
                 Moves = v.Moves.ToList()
             }).ToList() ?? new List<MoveVariation>();
             _analysisIsBlackPerspective = isBlackPerspective;
+            _linePosition=_board.ToFen();
             _analysisDepth = depth;
             Invalidate(_analysisPanelRect);
             Invalidate(_evalBarRect);
@@ -1115,7 +1119,7 @@ namespace ChessKit
             string currentKey = NormalizeFenForRepetition(currentFen);
             if (!string.IsNullOrWhiteSpace(currentKey))
             {
-                int repetitionCount = _history.Count(entry => string.Equals(NormalizeFenForRepetition(entry.Fen), currentKey, StringComparison.Ordinal));
+                int repetitionCount = _history.Take(_historyIndex+1).Count(entry => string.Equals(NormalizeFenForRepetition(entry.Fen), currentKey, StringComparison.Ordinal));
                 if (repetitionCount >= 3)
                     return "½-½ Repetition";
             }
@@ -1192,17 +1196,19 @@ namespace ChessKit
 
         public string? GetCurrentGamePgn()
         {
+            if(_path.Count>0 && !_reportMode && !_matchRunning && !_localBoard && (_study.Root.Children.Count>0 || _study.Tags.Count>0 || _study.Root.Notes.Count>0))
+                return ExportStudy();
             var moveTexts = GetCurrentGameMoveTextsForPgn(includeResultSuffix: false);
             if (moveTexts.Count == 0)
                 return null;
 
             return BuildPgn(
-                _selectedMatchWhiteEngine?.Name ?? "White",
-                _selectedMatchBlackEngine?.Name ?? "Black",
-                _matchTimeControlKey,
-                "*",
+                GetDisplayPlayerName(PieceColor.White),
+                GetDisplayPlayerName(PieceColor.Black),
+                _loadedGameMetadataActive ? _loadedGameTimeControlKey : StudioClock.Match(_matchTimeControlKey)?.Tag??_matchTimeControlKey,
+                _loadedGameMetadataActive ? _loadedGameResult : "*",
                 DateTime.UtcNow,
-                moveTexts);
+                moveTexts, _history[0].Fen, Seat(true), Seat(false),_whiteElo,_blackElo);
         }
 
         public bool CanAnalyzeCurrentGame()
@@ -1222,11 +1228,12 @@ namespace ChessKit
                 if (string.IsNullOrWhiteSpace(moveText))
                     continue;
 
+                var turn = ChessNotation.Turn(_history[0].Fen, i);
                 moves.Add(new GameAnalysisMoveInput
                 {
                     PlyIndex = i,
-                    MoveNumber = ((i - 1) / 2) + 1,
-                    IsWhiteMove = i % 2 == 1,
+                    MoveNumber = turn.Number,
+                    IsWhiteMove = turn.White,
                     MoveText = moveText,
                     FenBefore = _history[i - 1].Fen,
                     FenAfter = _history[i].Fen
@@ -1242,18 +1249,23 @@ namespace ChessKit
 
             return new GameAnalysisRequest
             {
-                WhiteName = _loadedGameMetadataActive ? _loadedGameWhiteName : (_selectedMatchWhiteEngine?.Name ?? "White"),
-                BlackName = _loadedGameMetadataActive ? _loadedGameBlackName : (_selectedMatchBlackEngine?.Name ?? "Black"),
-                Result = _loadedGameMetadataActive && !string.IsNullOrWhiteSpace(_loadedGameResult) && _loadedGameResult != "*"
+                StudyPgn = EditingStudy ? ExportStudy() : null,
+                StudyPath = EditingStudy ? _path.Skip(1).Select(n=>n.Parent!.Children.IndexOf(n)).ToArray() : [],
+                WhiteEngine = Seat(true), BlackEngine = Seat(false),
+                WhiteElo = _whiteElo, BlackElo = _blackElo,
+                WhiteName = GetDisplayPlayerName(PieceColor.White),
+                BlackName = GetDisplayPlayerName(PieceColor.Black),
+                Result = _loadedGameMetadataActive && _path[^1].IsMain && !string.IsNullOrWhiteSpace(_loadedGameResult) && _loadedGameResult != "*"
                     ? _loadedGameResult
                     : result,
-                TimeControlKey = _loadedGameMetadataActive ? _loadedGameTimeControlKey : _matchTimeControlKey,
+                TimeControlKey = _loadedGameMetadataActive ? _loadedGameTimeControlKey : StudioClock.Match(_matchTimeControlKey)?.Tag??_matchTimeControlKey,
                 Moves = moves
             };
         }
 
         public void ApplyGameAnalysisResults(IEnumerable<GameAnalysisMoveResult>? results)
         {
+            _treeLayoutDirty=true;
             _moveAnalysisByPly.Clear();
 
             if (results != null)
@@ -1269,8 +1281,10 @@ namespace ChessKit
                         string.Equals(before.Fen, result.FenBefore, StringComparison.Ordinal) &&
                         string.Equals(after.Fen, result.FenAfter, StringComparison.Ordinal);
 
-                    if (matchesCurrentHistory)
+                    if (matchesCurrentHistory){
                         _moveAnalysisByPly[result.PlyIndex] = result;
+                        if(result.PlyIndex<_path.Count)_path[result.PlyIndex].Analysis=result;
+                    }
                 }
             }
 
@@ -1281,7 +1295,7 @@ namespace ChessKit
 
         public void PreviewGameAnalysisMove(GameAnalysisMoveResult analysis)
         {
-            if (analysis.PlyIndex <= 0 || analysis.PlyIndex >= _history.Count)
+            if (analysis.PlyIndex <= 0 || analysis.PlyIndex >= _history.Count || _history[analysis.PlyIndex].Fen!=analysis.FenAfter || _history[analysis.PlyIndex-1].Fen!=analysis.FenBefore)
                 return;
 
             if (analysis.PlyIndex == _historyIndex)
@@ -1296,6 +1310,7 @@ namespace ChessKit
 
         public void ResetBoardToInitialPosition()
         {
+            SaveStudy();
             ClearLoadedGameMetadata();
             _board = CreateNewBoard();
             ClearSelection();
@@ -1321,6 +1336,7 @@ namespace ChessKit
                 if (selectedMove == null)
                     return false;
 
+                if(!WithinStudyLimit(selectedMove))return false;
                 moveText = FormatMoveText(selectedMove);
                 _board.Move(selectedMove);
                 PushHistory(moveText, selectedMove);
@@ -1351,6 +1367,7 @@ namespace ChessKit
                 return;
 
             _analysisVariations.Clear();
+            _linePosition=null;_lineTargets.Clear();
             _analysisDepth = 0;
             Invalidate(_analysisPanelRect);
             Invalidate(_evalBarRect);
@@ -1359,6 +1376,7 @@ namespace ChessKit
         protected override void OnDpiChanged(DpiChangedEventArgs e)
         {
             base.OnDpiChanged(e);
+            MinimumSize = new Size(Dpi.Scale(this, 920), Dpi.Scale(this, 760));
             // The form does manual layout (LayoutControls) and custom GDI drawing
             // sized off DeviceDpi, so re-lay-out and repaint when the window moves
             // to a monitor at a different scaling.
@@ -1372,14 +1390,18 @@ namespace ChessKit
 
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            if (_reportMode)
+            {
+                if (_boardRect.Width > 0) DrawBoard(e.Graphics);
+                return;
+            }
+            PaintStudio(e.Graphics);
+            using var panelBrush = new SolidBrush(Surface);
+            using var borderPen = new Pen(Color.FromArgb(42, 48, 57), 1);
+            using var boardBorderPen = new Pen(Color.FromArgb(70, 91, 94), 1);
 
-            using var panelBrush = new SolidBrush(Color.FromArgb(32, 32, 34));
-            using var borderPen = new Pen(Color.FromArgb(70, 90, 90, 95), 1);
-            using var boardBorderPen = new Pen(Color.FromArgb(110, 130, 130, 130), 1);
-
-            Rectangle boardPanel = GetBoardPanelRect();
-            e.Graphics.FillRectangle(panelBrush, boardPanel);
-            e.Graphics.DrawRectangle(borderPen, boardPanel);
+            using var boardPanel = CreateRoundedRect(GetBoardPanelRect(), Dpi.Scale(this, 8));
+            e.Graphics.FillPath(panelBrush, boardPanel);
 
             DrawBoardInfoBars(e.Graphics);
             DrawBoard(e.Graphics);
@@ -1388,8 +1410,9 @@ namespace ChessKit
 
             if (!_sidebarRect.IsEmpty)
             {
-                e.Graphics.FillRectangle(panelBrush, _sidebarRect);
-                e.Graphics.DrawRectangle(borderPen, _sidebarRect);
+                using var rail = CreateRoundedRect(_sidebarRect, Dpi.Scale(this, 8));
+                e.Graphics.FillPath(panelBrush, rail);
+                e.Graphics.DrawPath(borderPen, rail);
                 DrawAnalysisPanel(e.Graphics);
                 DrawMatchPanel(e.Graphics);
                 DrawOpeningBookPanel(e.Graphics);
@@ -1418,6 +1441,9 @@ namespace ChessKit
             int squareSize = _boardRect.Width / 8;
             Position? checkedKingSquare = GetCheckedKingSquare(out bool isCheckmate);
 
+            // Mouse-down lifts immediately. Keep the drag threshold separate
+            // so that a stationary click still selects or deselects.
+            bool lifted=_mouseDownOnBoard && _dragPiece!=null && _dragOriginSquare.HasValue;
             for (int displayRank = 0; displayRank < 8; displayRank++)
             {
                 for (int displayFile = 0; displayFile < 8; displayFile++)
@@ -1425,6 +1451,7 @@ namespace ChessKit
                     int x = _boardRect.Left + displayFile * squareSize;
                     int y = _boardRect.Top + displayRank * squareSize;
                     Rectangle squareRect = new Rectangle(x, y, squareSize, squareSize);
+                    if (_localBoard && !g.IsVisible(squareRect)) continue;
                     bool isLight = ((displayFile + displayRank) % 2) == 0;
 
                     using (var squareBrush = new SolidBrush(isLight ? _lightSquare : _darkSquare))
@@ -1436,9 +1463,9 @@ namespace ChessKit
                     bool isLastMoveSquare = TryGetLastMoveSquares(out var lastMoveFrom, out var lastMoveTo) &&
                         ((lastMoveFrom.HasValue && boardPosition == lastMoveFrom.Value) ||
                          (lastMoveTo.HasValue && boardPosition == lastMoveTo.Value));
-                    bool isDragOrigin = _isDraggingPiece && _dragOriginSquare.HasValue && _dragOriginSquare.Value == boardPosition;
+                    bool isDragOrigin = lifted && _dragOriginSquare==boardPosition;
                     bool isLegalTarget = _selectedMoves.Any(m => m.NewPosition == boardPosition);
-                    bool isDragHoverTarget = _isDraggingPiece && _dragHoverSquare.HasValue && _dragHoverSquare.Value == boardPosition && isLegalTarget;
+                    bool isDragHoverTarget = _dragHoverSquare.HasValue && _dragHoverSquare.Value == boardPosition && isLegalTarget;
 
                     if (checkedKingSquare.HasValue && boardPosition == checkedKingSquare.Value)
                     {
@@ -1447,18 +1474,18 @@ namespace ChessKit
 
                     if (isLastMoveSquare)
                     {
-                        using var lastMoveBrush = new SolidBrush(_highlightSquare);
+                        using var lastMoveBrush = new SolidBrush(_verdict is bool ok ? Color.FromArgb(156, ok ? Color.FromArgb(25,210,143) : Color.FromArgb(255,87,94)) : _highlightSquare);
                         g.FillRectangle(lastMoveBrush, squareRect);
                     }
 
                     if (isDragOrigin)
                     {
-                        using var dragOriginBrush = new SolidBrush(_dragOriginOverlay);
+                        using var dragOriginBrush = new SolidBrush(SelectedGreen);
                         g.FillRectangle(dragOriginBrush, squareRect);
                     }
                     else if (_selectedSquare.HasValue && _selectedSquare.Value == boardPosition)
                     {
-                        using var highlightBrush = new SolidBrush(_highlightSquare);
+                        using var highlightBrush = new SolidBrush(SelectedGreen);
                         g.FillRectangle(highlightBrush, squareRect);
                     }
 
@@ -1470,7 +1497,7 @@ namespace ChessKit
                     var piece = _board[boardPosition];
                     if (piece != null)
                     {
-                        if (isDragOrigin)
+                        if (isDragOrigin || _matchHost?.Lifting(boardPosition)==true)
                         {
                             DrawGhostPiece(g, piece, squareRect);
                             continue;
@@ -1481,7 +1508,7 @@ namespace ChessKit
                 }
             }
 
-            if (_analysisArrows.Count > 0)
+            if (!_tutoring && _analysisArrows.Count > 0)
             {
                 foreach (var arrow in _analysisArrows.OrderByDescending(a => a.Strength))
                 {
@@ -1496,14 +1523,18 @@ namespace ChessKit
                 DrawFreeAnalysisWatermark(g);
 
             DrawManualBoardAnnotations(g, squareSize);
+            _matchHost?.DrawQueue(g,squareSize);
+            if (_tutoring && !lifted) _tutor.PaintHint(g, squareSize);
 
-            if (_isDraggingPiece && _dragPiece != null)
+            if (lifted && _dragPiece != null)
             {
                 DrawFloatingPiece(g, _dragPiece, _dragLocation, squareSize);
             }
 
             DrawBoardCoordinates(g, squareSize);
-            DrawMoveClassificationBadge(g, squareSize);
+            if (_verdict is bool accepted) PaintVerdict(g, squareSize, accepted);
+            else if (!_tutoring) DrawMoveClassificationBadge(g, squareSize);
+            _matchHost?.DrawPromotionShade(g);
 
             g.InterpolationMode = previousInterpolation;
             g.PixelOffsetMode = previousPixelOffset;
@@ -1622,7 +1653,7 @@ namespace ChessKit
 
         private void DrawBoardInfoBar(Graphics g, Rectangle rect, PieceColor side, bool isTop)
         {
-            using var backBrush = new SolidBrush(Color.FromArgb(32, 32, 34));
+            using var backBrush = new SolidBrush(Surface);
             using var separatorPen = new Pen(Color.FromArgb(64, 70, 78), 1);
             using var nameBrush = new SolidBrush(Color.FromArgb(236, 236, 240));
             using var mutedBrush = new SolidBrush(Color.FromArgb(162, 166, 174));
@@ -1652,13 +1683,34 @@ namespace ChessKit
             }
             g.DrawEllipse(diskBorderPen, diskRect);
 
-            Rectangle nameRect = new Rectangle(diskRect.Right + 8, rect.Top + 2, rect.Width - pad * 2 - diskSize - 124, rect.Height - 4);
-            Rectangle clockRect = new Rectangle(rect.Right - pad - 104, rect.Top + 5, 104, rect.Height - 10);
-            Rectangle metaRect = new Rectangle(rect.Left + pad + Math.Min(220, rect.Width / 2), rect.Top + 2, rect.Width - pad * 2 - Math.Min(220, rect.Width / 2) - 112, rect.Height - 4);
+            bool timed = _matchRunning || _matchPaused || IsMatchGameContext();
+            int clockWidth = timed ? Dpi.Scale(this, 84) : 0;
+            Rectangle clockRect = new(rect.Right - pad - clockWidth, rect.Top + 4, clockWidth, rect.Height - 8);
+            int right = clockRect.Left - (timed ? 8 : 0);
+            var (extra,lead)=ChessNotation.Material(_board.ToFen(),side==PieceColor.White);
+            if(extra.Length>0)
+            {
+                int size=Math.Min(rect.Height-4,Dpi.Scale(this,20));
+                int price=lead>0?Dpi.Scale(this,32):0;
+                int step=Math.Clamp((right-diskRect.Right-price-size-65)/extra.Length,2,Math.Max(2,size*3/4));
+                int start=right-price-size-(extra.Length-1)*step;
+                if(start>diskRect.Right+38)
+                {
+                    if(price>0)g.DrawString("+"+lead,nameFont,nameBrush,new Rectangle(right-price,rect.Y,price,rect.Height),sfRight);
+                    for(int i=0;i<extra.Length;i++)
+                        if(_pieceImages.TryGetValue(char.ToUpperInvariant(extra[i]),out var piece))
+                            g.DrawImage(piece,new Rectangle(start+i*step,rect.Y+(rect.Height-size)/2,size,size));
+                    right=start-6;
+                }
+            }
+            int metaWidth = Math.Min((int)Math.Ceiling(g.MeasureString(meta, metaFont).Width) + 6, Math.Max(0, right - rect.Left - Dpi.Scale(this, 138)));
+            Rectangle metaRect = new(right - metaWidth, rect.Top, metaWidth, rect.Height);
+            Rectangle nameRect = new(diskRect.Right + 8, rect.Top, Math.Max(1, metaRect.Left - diskRect.Right - 14), rect.Height);
 
             g.DrawString(name, nameFont, nameBrush, nameRect, sfLeft);
-            if (!string.IsNullOrWhiteSpace(meta))
+            if (metaWidth > 0 && !string.IsNullOrWhiteSpace(meta))
                 g.DrawString(meta, metaFont, mutedBrush, metaRect, sfRight);
+            if (!timed) return;
 
             using var clockPath = CreateRoundedRect(clockRect, 7);
             using var clockBrush = new SolidBrush(side == PieceColor.White ? Color.FromArgb(238, 238, 230) : Color.FromArgb(45, 46, 52));
@@ -1680,6 +1732,7 @@ namespace ChessKit
             if (_loadedGameMetadataActive)
                 return side == PieceColor.White ? _loadedGameWhiteName : _loadedGameBlackName;
 
+            if (!_matchRunning && !_matchPaused && !IsMatchGameContext()) return side == PieceColor.White ? "White" : "Black";
             return side == PieceColor.White
                 ? (_selectedMatchWhiteEngine?.Name ?? "White")
                 : (_selectedMatchBlackEngine?.Name ?? "Black");
@@ -1709,16 +1762,18 @@ namespace ChessKit
             {
                 if (isTop)
                     return string.IsNullOrWhiteSpace(_loadedGameTimeControlKey) ? "Imported PGN" : _loadedGameTimeControlKey;
+                if(_path.Count>0 && !_path[^1].IsMain)return "Variation";
                 return string.IsNullOrWhiteSpace(_loadedGameResult) ? "Result *" : $"Result {_loadedGameResult}";
             }
 
-            return isTop ? "Analysis board" : (_board.Turn == side ? "To move" : "");
+            if (_board.Turn != side || _board.IsEndGame) return "";
+            return _analysisVariations.Count > 0 ? FormatEvaluationText(_analysisVariations[0], _analysisIsBlackPerspective) : "To move";
         }
 
         private bool IsMatchGameContext()
         {
             return !_loadedGameMetadataActive &&
-                   (_history.Count > 1 || _matchWhiteWins > 0 || _matchBlackWins > 0 || _matchDraws > 0);
+                   (_matchWhiteWins > 0 || _matchBlackWins > 0 || _matchDraws > 0);
         }
 
         private Position? GetCheckedKingSquare(out bool isCheckmate)
@@ -1745,11 +1800,10 @@ namespace ChessKit
             if (_analysisPanelRect.IsEmpty)
                 return;
 
-            using var panelBrush = new SolidBrush(Color.FromArgb(38, 38, 41));
-            using var borderPen = new Pen(Color.FromArgb(65, 80, 80, 86), 1);
+            using var panelBrush = new SolidBrush(Surface);
+            using var borderPen = new Pen(Surface, 1);
             using var titleBrush = new SolidBrush(Color.FromArgb(230, 230, 230));
             using var mutedBrush = new SolidBrush(Color.FromArgb(155, 155, 160));
-            using var lineBrush = new SolidBrush(Color.FromArgb(225, 225, 225));
             using var titleFont = new Font("Segoe UI Semibold", 10.5f, FontStyle.Bold);
             using var lineFont = new Font("Consolas", 9.5f, FontStyle.Regular);
             using var smallFont = new Font("Segoe UI", 8.5f, FontStyle.Regular);
@@ -1773,16 +1827,17 @@ namespace ChessKit
             int controlBottom = Math.Max(
                 _analysisEngineComboBox.Bottom,
                 Math.Max(_analysisThreadsComboBox.Bottom, _analysisHashComboBox.Bottom));
-            int y = controlBottom + 12;
+            int y = controlBottom + Dpi.Scale(this, 12);
             Rectangle textRect = new Rectangle(textLeft, y, _analysisPanelRect.Width - pad * 2, Math.Max(24, _analysisPanelRect.Bottom - y - pad));
 
+            _lineTargets.Clear();
             if (_analysisVariations.Count == 0)
             {
                 g.DrawString(_analysisStatusText, smallFont, mutedBrush, textRect);
                 return;
             }
 
-            Region oldClip = g.Clip;
+            using Region oldClip = g.Clip;
             g.SetClip(textRect);
             int lineHeight = Math.Max(22, TextHeight(lineFont) + 2);
             foreach (var variation in _analysisVariations.Take(_analysisLineCount))
@@ -1792,7 +1847,12 @@ namespace ChessKit
                     ? "-"
                     : string.Join(" ", variation.Moves.Take(4));
                 string text = $"{variation.Rank}. {score,-6} {pv}";
-                g.DrawString(text, lineFont, lineBrush, textLeft, y);
+                var slot=new Rectangle(textLeft,y,textRect.Width,lineHeight);
+                bool insert=EditingStudy&&_linePosition==_board.ToFen()&&variation.Moves.Count>0;
+                _lineTargets.Add(slot);
+                var content=new Rectangle(textLeft,y,Math.Max(12,textRect.Width-(insert?55:0)),lineHeight);
+                TextRenderer.DrawText(g,text,lineFont,content,Ink,TextFormatFlags.EndEllipsis|TextFormatFlags.NoPadding|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine);
+                if(insert)TextRenderer.DrawText(g,"+ Add",_uiFont,new Rectangle(slot.Right-55,y,55,lineHeight),Mint,TextFormatFlags.VerticalCenter|TextFormatFlags.Right);
                 y += lineHeight;
             }
             g.Clip = oldClip;
@@ -1964,8 +2024,8 @@ namespace ChessKit
             if (_matchPanelRect.IsEmpty)
                 return;
 
-            using var panelBrush = new SolidBrush(Color.FromArgb(36, 36, 39));
-            using var borderPen = new Pen(Color.FromArgb(65, 80, 80, 86), 1);
+            using var panelBrush = new SolidBrush(Surface);
+            using var borderPen = new Pen(Surface, 1);
             using var titleBrush = new SolidBrush(Color.FromArgb(230, 230, 230));
             using var mutedBrush = new SolidBrush(Color.FromArgb(160, 160, 166));
             using var titleFont = new Font("Segoe UI Semibold", 10.5f, FontStyle.Bold);
@@ -1977,9 +2037,10 @@ namespace ChessKit
             int pad = 10;
             int x = _matchPanelRect.Left + pad;
             int y = _matchPanelRect.Top + 8;
-            g.DrawString("Engine Match", titleFont, titleBrush, x, y);
+            if (_matchLengthLabel.Left > x + g.MeasureString("Engine Match", titleFont).Width)
+                g.DrawString("Engine Match", titleFont, titleBrush, x, y);
 
-            int statusY = _matchPanelRect.Top + 48;
+            int statusY = _matchPanelRect.Top + Dpi.Scale(this, 48);
             using var statusFormat = new StringFormat
             {
                 Alignment = StringAlignment.Near,
@@ -2000,91 +2061,52 @@ namespace ChessKit
             return path;
         }
 
-        private void DrawInlineEvalBar(Graphics g, Rectangle barRect)
+        private EvaluationAppearance _evalStyle=EvaluationAppearance.Default;
+
+        internal void SetEvaluationAppearance(EvaluationAppearance value)
         {
-            if (barRect.IsEmpty)
-                return;
-
-            using var borderPen = new Pen(Color.FromArgb(90, 95, 95, 100), 1);
-            using var whiteBrush = new SolidBrush(Color.FromArgb(238, 238, 230));
-            using var blackBrush = new SolidBrush(Color.FromArgb(35, 35, 38));
-            using var neutralPen = new Pen(Color.FromArgb(140, 120, 120, 125), 1);
-
-            double displayEval = 0;
-            var best = _analysisVariations.FirstOrDefault();
-            if (best != null)
-            {
-                displayEval = best.ScoreType == "mate"
-                    ? ((best.MateIn ?? 0) >= 0 ? 8 : -8)
-                    : Math.Clamp(best.Score, -8, 8);
-
-                if (_analysisIsBlackPerspective)
-                    displayEval = -displayEval;
-            }
-
-            double whiteRatio = 0.5 + Math.Tanh(displayEval / 4.0) * 0.45;
-            int whiteHeight = (int)Math.Round(barRect.Height * whiteRatio);
-            // The side at the bottom of the board fills up for its advantage: not
-            // flipped => White at the bottom; flipped => Black at the bottom.
-            int topHeight = _boardFlipped ? whiteHeight : barRect.Height - whiteHeight;
-            Rectangle topRect = new Rectangle(barRect.Left, barRect.Top, barRect.Width, topHeight);
-            Rectangle bottomRect = new Rectangle(barRect.Left, topRect.Bottom, barRect.Width, barRect.Height - topHeight);
-
-            g.FillRectangle(_boardFlipped ? whiteBrush : blackBrush, topRect);
-            g.FillRectangle(_boardFlipped ? blackBrush : whiteBrush, bottomRect);
-            g.DrawRectangle(borderPen, barRect);
-            int centerY = barRect.Top + barRect.Height / 2;
-            g.DrawLine(neutralPen, barRect.Left, centerY, barRect.Right, centerY);
-
-            if (best != null)
-            {
-                using var textFont = new Font("Segoe UI Semibold", 7.5f, FontStyle.Bold);
-                string evalText = FormatEvaluationText(best, _analysisIsBlackPerspective);
-                SizeF textSize = g.MeasureString(evalText, textFont);
-                float chipWidth = Math.Min(barRect.Width - 4, textSize.Width + 8);
-                float chipHeight = Math.Min(22, textSize.Height + 4);
-                float chipX = barRect.Left + (barRect.Width - chipWidth) / 2f;
-                float chipY = barRect.Top + (barRect.Height - chipHeight) / 2f;
-                var chipRect = new RectangleF(chipX, chipY, chipWidth, chipHeight);
-                using (var chipPath = CreateRoundedRect(Rectangle.Round(chipRect), 5))
-                using (var chipBrush = new SolidBrush(Color.FromArgb(190, 24, 25, 28)))
-                using (var chipBorderPen = new Pen(Color.FromArgb(130, 238, 238, 230), 1))
-                {
-                    g.FillPath(chipBrush, chipPath);
-                    g.DrawPath(chipBorderPen, chipPath);
-                }
-
-                float textX = chipRect.Left + (chipRect.Width - textSize.Width) / 2f;
-                float textY = chipRect.Top + (chipRect.Height - textSize.Height) / 2f;
-                using var textBrush = new SolidBrush(Color.FromArgb(248, 248, 244));
-                g.DrawString(evalText, textFont, textBrush, textX, textY);
-            }
+            if (InvokeRequired) { BeginInvoke(() => SetEvaluationAppearance(value)); return; }
+            var next=value.Normalize();
+            bool resize=next.Width(true)!=_evalStyle.Width(true);
+            _evalStyle=next;
+            if (resize) LayoutControls();
+            Invalidate();
         }
 
-        private void DrawMoveTargetHint(Graphics g, Rectangle squareRect, int squareSize, Position boardPosition, bool isDragHoverTarget)
+        private void DrawInlineEvalBar(Graphics g, Rectangle barRect)
         {
-            bool hasPiece = _board[boardPosition] != null;
+            var best=_analysisVariations.FirstOrDefault();
+            int sign=_analysisIsBlackPerspective ? -1 : 1;
+            bool mate=best?.ScoreType=="mate";
+            double score=(best?.Score ?? 0)*sign;
+            int mateIn=(best?.MateIn ?? 0)*sign;
+            double distance=mate ? (mateIn>=0 ? 8 : -8) : Math.Clamp(score,-8,8);
+            double white=.5+Math.Tanh(distance/4)*.45;
+            _evalStyle.Draw(g,barRect,DeviceDpi/96f,white,_boardFlipped,score,mate,mateIn,best!=null);
+        }
 
-            if (isDragHoverTarget)
+        private void DrawMoveTargetHint(Graphics g, Rectangle rect, int size, Position position, bool hover)
+        {
+            using var brush = new SolidBrush(TargetGreen);
+            if (hover)
             {
-                using var hoverBrush = new SolidBrush(hasPiece ? Color.FromArgb(82, 42, 70, 36) : _dragHoverOverlay);
-                g.FillRectangle(hoverBrush, squareRect);
-            }
-
-            if (hasPiece)
-            {
+                g.FillRectangle(brush,rect);
                 return;
             }
-
-            int hintSize = Math.Max(12, squareSize / 4);
-
-            Rectangle hintRect = new Rectangle(
-                squareRect.Left + (squareSize - hintSize) / 2,
-                squareRect.Top + (squareSize - hintSize) / 2,
-                hintSize,
-                hintSize);
-            using var hintBrush = new SolidBrush(isDragHoverTarget ? Color.FromArgb(170, 45, 45, 45) : _targetHintColor);
-            g.FillEllipse(hintBrush, hintRect);
+            if (_board[position]!=null)
+            {
+                // Capture targets leave the piece visible inside a circular cutout.
+                var state=g.Save();
+                g.SetClip(rect,CombineMode.Intersect);
+                using var ring=new GraphicsPath(FillMode.Alternate);
+                ring.AddRectangle(rect);
+                float border=size*.065f;
+                ring.AddEllipse(rect.X-border,rect.Y-border,size+2*border,size+2*border);
+                g.FillPath(brush,ring);
+                g.Restore(state);
+                return;
+            }
+            g.FillEllipse(brush,rect.X+size*.34f,rect.Y+size*.34f,size*.32f,size*.32f);
         }
 
         private static void DrawKingDangerOverlay(Graphics g, Rectangle squareRect, bool isCheckmate)
@@ -2127,98 +2149,38 @@ namespace ChessKit
 
         private void DrawBoardCoordinates(Graphics g, int squareSize)
         {
-            using var lightCoordBrush = new SolidBrush(Color.FromArgb(140, 90, 70));
-            using var darkCoordBrush = new SolidBrush(Color.FromArgb(245, 235, 210));
-
-            for (int displayFile = 0; displayFile < 8; displayFile++)
+            // Keep the labels outside the pieces, even on a narrow board.
+            int pad = Dpi.Scale(this, 1);
+            using var light = new SolidBrush(Color.FromArgb(42, 84, 78));
+            using var dark = new SolidBrush(Color.FromArgb(250, 253, 251));
+            using var small = new Font(_coordFont.FontFamily, Math.Min(_coordFont.Size, squareSize * 72f / DeviceDpi * .166f), FontStyle.Bold);
+            using var format = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Near };
+            for (int i = 0; i < 8; i++)
             {
-                int x = _boardRect.Left + displayFile * squareSize;
-                int y = _boardRect.Bottom - squareSize;
-                bool isLight = ((displayFile + 7) % 2) == 0;
-                Brush brush = isLight ? lightCoordBrush : darkCoordBrush;
-                char fileLabel = _boardFlipped ? (char)('h' - displayFile) : (char)('a' + displayFile);
-                g.DrawString(fileLabel.ToString(), _coordFont, brush, x + 7, y + squareSize - 38);
+                Brush brush = i % 2 == 0 ? dark : light;
+                int x = _boardRect.Left + i * squareSize;
+                int y = _boardRect.Top + i * squareSize;
+                char file = _boardFlipped ? (char)('h' - i) : (char)('a' + i);
+                int rank = _boardFlipped ? i + 1 : 8 - i;
+                g.DrawString(file.ToString(), small, brush, x + pad, _boardRect.Bottom - small.Height - pad);
+                g.DrawString(rank.ToString(), small, brush, _boardRect.Right - pad, y + pad, format);
             }
+        }
 
-            for (int displayRank = 0; displayRank < 8; displayRank++)
-            {
-                int x = _boardRect.Right - 26;
-                int y = _boardRect.Top + displayRank * squareSize;
-                bool isLight = ((7 + displayRank) % 2) == 0;
-                Brush brush = isLight ? lightCoordBrush : darkCoordBrush;
-                int rankLabel = _boardFlipped ? displayRank + 1 : 8 - displayRank;
-                g.DrawString(rankLabel.ToString(), _coordFont, brush, x, y + 8);
-            }
+        private ArrowAppearance _appearance = ArrowAppearance.Default;
+
+        internal void SetArrowAppearance(ArrowAppearance appearance)
+        {
+            if (InvokeRequired) { BeginInvoke(() => SetArrowAppearance(appearance)); return; }
+            _appearance = appearance.Normalize();
+            Invalidate(_boardRect);
         }
 
         private void DrawAnalysisArrow(Graphics g, MoveArrow arrow, int totalArrowCount, int squareSize)
         {
-            float fromX, fromY, toX, toY;
-
-            if (_boardFlipped)
-            {
-                fromX = _boardRect.X + (7 - arrow.FromFile + 0.5f) * squareSize;
-                fromY = _boardRect.Y + (arrow.FromRank + 0.5f) * squareSize;
-                toX = _boardRect.X + (7 - arrow.ToFile + 0.5f) * squareSize;
-                toY = _boardRect.Y + (arrow.ToRank + 0.5f) * squareSize;
-            }
-            else
-            {
-                fromX = _boardRect.X + (arrow.FromFile + 0.5f) * squareSize;
-                fromY = _boardRect.Y + (7 - arrow.FromRank + 0.5f) * squareSize;
-                toX = _boardRect.X + (arrow.ToFile + 0.5f) * squareSize;
-                toY = _boardRect.Y + (7 - arrow.ToRank + 0.5f) * squareSize;
-            }
-
-            float dx = toX - fromX;
-            float dy = toY - fromY;
-            float length = (float)Math.Sqrt(dx * dx + dy * dy);
-            if (length <= 0f)
-                return;
-
-            float unitX = dx / length;
-            float unitY = dy / length;
-            float startOffset = squareSize * 0.16f;
-            float endOffset = squareSize * 0.12f;
-
-            fromX += unitX * startOffset;
-            fromY += unitY * startOffset;
-            toX -= unitX * endOffset;
-            toY -= unitY * endOffset;
-
-            float normalizedSquare = Math.Clamp(squareSize / 80f, 0.70f, 1.30f);
-            float compressedScale = (float)Math.Pow(normalizedSquare, 0.55f);
-            float widthScale = Math.Clamp(compressedScale, 0.66f, 1.12f);
-            float lengthScale = Math.Clamp(compressedScale * 0.99f, 0.62f, 1.06f);
-
-            float prominence = ArrowRankScale.GetProminence(arrow.Strength, totalArrowCount);
-            float strongestThickness = Math.Clamp(squareSize * 0.19f, 7.6f, 13.8f);
-            float weakestThickness = Math.Clamp(squareSize * 0.086f, 3.7f, 5.8f);
-            float thickness = ArrowRankScale.Lerp(weakestThickness, strongestThickness, prominence);
-            float weakestHeadWidthPixels = weakestThickness * 2.5f * widthScale;
-            float strongestHeadWidthPixels = strongestThickness * 4.25f * widthScale;
-            float weakestHeadLengthPixels = weakestThickness * 2.25f * lengthScale;
-            float strongestHeadLengthPixels = strongestThickness * 3.9f * lengthScale;
-            float headWidth = ArrowRankScale.Lerp(
-                weakestHeadWidthPixels,
-                strongestHeadWidthPixels,
-                prominence) / thickness;
-            float headLength = ArrowRankScale.Lerp(
-                weakestHeadLengthPixels,
-                strongestHeadLengthPixels,
-                prominence) / thickness;
-            int alpha = (int)MathF.Round(ArrowRankScale.Lerp(78f, 118f, prominence));
-            Color arrowColor = Color.FromArgb(alpha, 38, 84, 132);
-
-            using var pen = new Pen(arrowColor, thickness);
-            pen.StartCap = LineCap.Round;
-            pen.EndCap = LineCap.Custom;
-            using var cap = new AdjustableArrowCap(headWidth, headLength, true);
-            cap.MiddleInset = 0;
-            pen.CustomEndCap = cap;
-            g.DrawLine(pen, fromX, fromY, toX, toY);
-
-            DrawAnalysisDepthMarker(g, arrow, squareSize, fromX, fromY, toX, toY);
+            var (start, end) = _appearance.DrawMove(g, _boardRect, arrow, totalArrowCount, squareSize, _boardFlipped, peers: _analysisArrows);
+            if (_appearance.ShowDepth)
+                DrawAnalysisDepthMarker(g, arrow, squareSize, start.X, start.Y, end.X, end.Y);
         }
 
         private void DrawAnalysisDepthMarker(Graphics g, MoveArrow arrow, int squareSize, float fromX, float fromY, float toX, float toY)
@@ -2293,39 +2255,9 @@ namespace ChessKit
         {
             PointF fromCenter = GetBoardSquareCenter(from, squareSize);
             PointF toCenter = GetBoardSquareCenter(to, squareSize);
-
-            float dx = toCenter.X - fromCenter.X;
-            float dy = toCenter.Y - fromCenter.Y;
-            float length = (float)Math.Sqrt((dx * dx) + (dy * dy));
-            if (length <= 0f)
-                return;
-
-            float unitX = dx / length;
-            float unitY = dy / length;
-            float startOffset = squareSize * 0.18f;
-            float headLength = Math.Clamp(squareSize * 0.30f, 21f, 38f);
-            float headWidth = Math.Clamp(squareSize * 0.42f, 30f, 54f);
-            float endOffset = squareSize * 0.15f;
-            fromCenter.X += unitX * startOffset;
-            fromCenter.Y += unitY * startOffset;
-            toCenter.X -= unitX * endOffset;
-            toCenter.Y -= unitY * endOffset;
-
-            PointF tip = toCenter;
-            PointF neck = new PointF(tip.X - (unitX * headLength), tip.Y - (unitY * headLength));
-            PointF normal = new PointF(-unitY, unitX);
-            PointF left = new PointF(neck.X + (normal.X * headWidth / 2f), neck.Y + (normal.Y * headWidth / 2f));
-            PointF right = new PointF(neck.X - (normal.X * headWidth / 2f), neck.Y - (normal.Y * headWidth / 2f));
-
-            float thickness = Math.Clamp(squareSize * 0.13f, 9.0f, 18.0f);
-            using var pen = new Pen(color, thickness)
-            {
-                StartCap = LineCap.Round,
-                EndCap = LineCap.Round
-            };
-            using var headBrush = new SolidBrush(color);
-            g.DrawLine(pen, fromCenter, neck);
-            g.FillPolygon(headBrush, new[] { tip, left, right });
+            var brush = ArrowAppearance.Default with { Rgb = color.ToArgb() & 0xFFFFFF,
+                Opacity = (int)Math.Round(color.A / 2.55) };
+            brush.Draw(g,fromCenter,toCenter,squareSize,1f);
         }
 
         private PointF GetBoardSquareCenter(Position boardPosition, int squareSize)
@@ -2611,6 +2543,12 @@ namespace ChessKit
 
         private void AnalysisBoardForm_MouseDown(object? sender, MouseEventArgs e)
         {
+            if(e.Button==MouseButtons.Left && !_tutoring && !_analysisPanelRect.IsEmpty && _analysisPanelRect.Contains(e.Location)){
+                int row=_lineTargets.FindIndex(rect=>rect.Contains(e.Location));
+                if(row>=0){EngineLineMenu(row,e.Location);return;}
+            }
+            if (_matchHost?.BoardDown(e)==true) return;
+            if (_boardLocked) return;
             if (e.Button == MouseButtons.Right)
             {
                 var square = TryResolveSquareFromPoint(e.Location);
@@ -2646,11 +2584,13 @@ namespace ChessKit
                 _dragOriginSquare = clickedSquare.Value;
                 _dragPiece = clickedPiece;
                 SelectSquare(clickedSquare.Value);
+                if(_selectedMoves.Length==0){_dragOriginSquare=null;_dragPiece=null;}
             }
         }
 
         private void AnalysisBoardForm_MouseMove(object? sender, MouseEventArgs e)
         {
+            if (_matchHost?.BoardMove(e)==true) return;
             if (_rightMouseDownOnBoard && _rightMouseDownSquare.HasValue)
             {
                 Position? rightHoverSquare = TryResolveSquareFromPoint(e.Location);
@@ -2668,14 +2608,19 @@ namespace ChessKit
                 return;
             }
 
-            if (!_mouseDownOnBoard || !_dragOriginSquare.HasValue || _dragPiece == null)
-                return;
-
-            _dragLocation = e.Location;
             Position? hoverSquare = TryResolveSquareFromPoint(e.Location);
-            _dragHoverSquare = hoverSquare.HasValue && _selectedMoves.Any(m => m.NewPosition == hoverSquare.Value)
-                ? hoverSquare
-                : null;
+            Position? target = hoverSquare.HasValue && _selectedMoves.Any(m=>m.NewPosition==hoverSquare.Value)
+                ? hoverSquare : null;
+            bool changed=!Nullable.Equals(_dragHoverSquare,target);
+            _dragHoverSquare=target;
+            if (!_mouseDownOnBoard || !_dragOriginSquare.HasValue || _dragPiece == null)
+            {
+                if(changed)Invalidate(_boardRect);
+                return;
+            }
+            var previousLocation = _dragLocation;
+            bool wasDragging = _isDraggingPiece;
+            _dragLocation = e.Location;
 
             if (!_isDraggingPiece)
             {
@@ -2687,11 +2632,20 @@ namespace ChessKit
                 }
             }
 
-            Invalidate();
+            if (wasDragging && _localBoard) RepaintDrag(previousLocation,e.Location);
+            else Invalidate();
+        }
+
+        private void RepaintDrag(Point from, Point to)
+        {
+            int cell = _boardRect.Width / 8 + 2;
+            Invalidate(Rectangle.Inflate(Rectangle.FromLTRB(Math.Min(from.X,to.X),Math.Min(from.Y,to.Y),
+                Math.Max(from.X,to.X),Math.Max(from.Y,to.Y)),cell,cell));
         }
 
         private void AnalysisBoardForm_MouseUp(object? sender, MouseEventArgs e)
         {
+            if (_matchHost?.BoardUp(e)==true) return;
             if (e.Button == MouseButtons.Right && _rightMouseDownOnBoard)
             {
                 Position? rightReleasedSquare = TryResolveSquareFromPoint(e.Location);
@@ -2759,6 +2713,7 @@ namespace ChessKit
             }
 
             ResetDragState(clearSelection: false);
+            Invalidate(_boardRect);
         }
 
         private void SelectSquare(Position square)
@@ -2774,7 +2729,10 @@ namespace ChessKit
             try
             {
                 _selectedSquare = square;
-                _selectedMoves = _board.Moves(square, false, false);
+                // Retain legal SAN (including disambiguation) for history and review drills.
+                _selectedMoves = _board.Moves(square, false, true);
+                _dragHoverSquare=null;
+                if(_selectedMoves.Length==0)ClearSelection();
             }
             catch (ChessPieceNotFoundException)
             {
@@ -2787,6 +2745,7 @@ namespace ChessKit
         private void ClearSelection()
         {
             _selectedSquare = null;
+            _dragHoverSquare=null;
             _selectedMoves = Array.Empty<Move>();
         }
 
@@ -2830,15 +2789,18 @@ namespace ChessKit
 
         private void SyncStatus()
         {
+            if (_localBoard) { ReportPositionChanged?.Invoke(_historyIndex); return; }
             _fenTextBox.Text = _board.ToFen();
             _turnLabel.Text = _board.Turn == PieceColor.White ? "Turn: White" : "Turn: Black";
-            QueueOpeningBookLookup();
+            if (_tutoring) _tutor.Observe();
+            if (_reportMode) ReportPositionChanged?.Invoke(_historyIndex);
+            else QueueOpeningBookLookup();
         }
 
         private void ResetHistory()
         {
+            SaveStudy();
             _moveAnalysisByPly.Clear();
-            _variationsByParentIndex.Clear();
             _history.Clear();
             _history.Add(new HistoryEntry
             {
@@ -2846,193 +2808,21 @@ namespace ChessKit
                 MoveText = ""
             });
             _historyIndex = 0;
+            StartTree();ClearAnalysisVariations();
             RefreshMoveGrid();
             RefreshMatchConfigButtons();
         }
 
         private void PushHistory(string moveText, Move? move = null)
         {
-            bool truncated = _historyIndex < _history.Count - 1;
-            if (truncated)
-            {
-                PreserveFutureAsVariation(_historyIndex);
-                RemoveVariationsAfter(_historyIndex);
-                _history.RemoveRange(_historyIndex + 1, _history.Count - (_historyIndex + 1));
-            }
-
-            RemoveAnalysisFrom(_historyIndex + 1);
-            _history.Add(new HistoryEntry
-            {
-                Fen = _board.ToFen(),
-                MoveText = moveText,
-                LastMoveFrom = move?.OriginalPosition,
-                LastMoveTo = move?.NewPosition
-            });
-            _historyIndex = _history.Count - 1;
-
-            // Clean forward append with no variations: O(1) incremental grid update
-            // instead of the full O(n) rebuild (which made self-play lag grow O(n^2)
-            // with move count). Any truncation/variation falls back to the rebuild.
-            if (!truncated && _variationsByParentIndex.Count == 0)
-                AppendMoveToGrid(_historyIndex);
-            else
-                RefreshMoveGrid();
-
-            RefreshMatchConfigButtons();
-        }
-
-        private void PreserveFutureAsVariation(int parentIndex)
-        {
-            if (parentIndex < 0 || parentIndex >= _history.Count - 1)
-                return;
-
-            var entries = _history
-                .Skip(parentIndex + 1)
-                .Select(CloneHistoryEntry)
-                .ToList();
-            if (entries.Count == 0)
-                return;
-
-            var analysisByOffset = new Dictionary<int, GameAnalysisMoveResult>();
-            for (int offset = 0; offset < entries.Count; offset++)
-            {
-                int sourcePly = parentIndex + 1 + offset;
-                if (_moveAnalysisByPly.TryGetValue(sourcePly, out GameAnalysisMoveResult? analysis))
-                    analysisByOffset[offset] = CloneAnalysisForVariation(analysis);
-            }
-
-            string signature = BuildVariationSignature(entries);
-            if (!_variationsByParentIndex.TryGetValue(parentIndex, out var lines))
-            {
-                lines = new List<VariationLine>();
-                _variationsByParentIndex[parentIndex] = lines;
-            }
-
-            if (lines.Any(line => string.Equals(BuildVariationSignature(line.Entries), signature, StringComparison.Ordinal)))
-                return;
-
-            lines.Add(new VariationLine
-            {
-                ParentIndex = parentIndex,
-                Entries = entries,
-                AnalysisByOffset = analysisByOffset
-            });
-        }
-
-        private void PromoteVariationToMainLine(VariationLine variation)
-        {
-            if (variation.ParentIndex < 0 || variation.ParentIndex >= _history.Count || variation.Entries.Count == 0)
-                return;
-
-            PreserveFutureAsVariation(variation.ParentIndex);
-            RemoveVariationsAfter(variation.ParentIndex);
-            RemoveAnalysisFrom(variation.ParentIndex + 1);
-            _history.RemoveRange(variation.ParentIndex + 1, _history.Count - (variation.ParentIndex + 1));
-            _history.AddRange(variation.Entries.Select(CloneHistoryEntry));
-            RestoreVariationAnalysis(variation);
-
-            if (_variationsByParentIndex.TryGetValue(variation.ParentIndex, out var lines))
-            {
-                lines.RemoveAll(line => line.Id == variation.Id);
-                if (lines.Count == 0)
-                    _variationsByParentIndex.Remove(variation.ParentIndex);
-            }
-
-            _historyIndex = Math.Min(variation.ParentIndex + 1, _history.Count - 1);
-            _board = ChessBoard.LoadFromFen(_history[_historyIndex].Fen, AutoEndgameRules.All);
-            ClearSelection();
-            ResetDragState(clearSelection: false);
-            SyncStatus();
-            RefreshMoveGrid();
-            ClearAnalysisArrows();
-            ClearAnalysisVariations();
-            Invalidate();
-            EmitSnapshot();
-        }
-
-        private static HistoryEntry CloneHistoryEntry(HistoryEntry entry)
-        {
-            return new HistoryEntry
-            {
-                Fen = entry.Fen,
-                MoveText = entry.MoveText,
-                LastMoveFrom = entry.LastMoveFrom,
-                LastMoveTo = entry.LastMoveTo
+            var entry=new HistoryEntry{
+                Fen=_board.ToFen(),MoveText=moveText,
+                LastMoveFrom=move?.OriginalPosition,LastMoveTo=move?.NewPosition,
+                LocalUci=move==null?null:ToUciMove(move)
             };
-        }
-
-        private static GameAnalysisMoveResult CloneAnalysisForVariation(GameAnalysisMoveResult source)
-        {
-            return new GameAnalysisMoveResult
-            {
-                PlyIndex = source.PlyIndex,
-                MoveNumber = source.MoveNumber,
-                IsWhiteMove = source.IsWhiteMove,
-                MoveText = source.MoveText,
-                FenBefore = source.FenBefore,
-                FenAfter = source.FenAfter,
-                BestMove = source.BestMove,
-                EvalBefore = source.EvalBefore,
-                EvalAfterForMover = source.EvalAfterForMover,
-                Loss = source.Loss,
-                Classification = source.Classification,
-                Depth = source.Depth,
-                IsMateScore = source.IsMateScore,
-                MateIn = source.MateIn
-            };
-        }
-
-        private void RestoreVariationAnalysis(VariationLine variation)
-        {
-            foreach (var pair in variation.AnalysisByOffset)
-            {
-                int offset = pair.Key;
-                int plyIndex = variation.ParentIndex + 1 + offset;
-                if (plyIndex <= 0 || plyIndex >= _history.Count || offset < 0 || offset >= variation.Entries.Count)
-                    continue;
-
-                HistoryEntry before = _history[plyIndex - 1];
-                HistoryEntry after = _history[plyIndex];
-                _moveAnalysisByPly[plyIndex] = CloneAnalysisForPly(pair.Value, plyIndex, before, after);
-            }
-        }
-
-        private static GameAnalysisMoveResult CloneAnalysisForPly(GameAnalysisMoveResult source, int plyIndex, HistoryEntry before, HistoryEntry after)
-        {
-            return new GameAnalysisMoveResult
-            {
-                PlyIndex = plyIndex,
-                MoveNumber = ((plyIndex - 1) / 2) + 1,
-                IsWhiteMove = plyIndex % 2 == 1,
-                MoveText = StripResultSuffix(after.MoveText ?? string.Empty),
-                FenBefore = before.Fen,
-                FenAfter = after.Fen,
-                BestMove = source.BestMove,
-                EvalBefore = source.EvalBefore,
-                EvalAfterForMover = source.EvalAfterForMover,
-                Loss = source.Loss,
-                Classification = source.Classification,
-                Depth = source.Depth,
-                IsMateScore = source.IsMateScore,
-                MateIn = source.MateIn
-            };
-        }
-
-        private static string BuildVariationSignature(IEnumerable<HistoryEntry> entries)
-        {
-            return string.Join("|", entries.Select(entry => entry.Fen));
-        }
-
-        private void RemoveAnalysisFrom(int plyIndex)
-        {
-            foreach (int key in _moveAnalysisByPly.Keys.Where(key => key >= plyIndex).ToList())
-                _moveAnalysisByPly.Remove(key);
-        }
-
-        private void RemoveVariationsAfter(int parentIndex)
-        {
-            foreach (int key in _variationsByParentIndex.Keys.Where(key => key > parentIndex).ToList())
-                _variationsByParentIndex.Remove(key);
+            if(!_reportMode && !_localBoard && move!=null){PushStudy(entry);return;}
+            if(_historyIndex+1<_history.Count)_history.RemoveRange(_historyIndex+1,_history.Count-_historyIndex-1);
+            _history.Add(entry);_historyIndex++;
         }
 
         private static Move? TryFindMoveForFenTransition(string beforeFen, string afterFen)
@@ -3226,8 +3016,8 @@ namespace ChessKit
             if (_matchRunning)
                 throw new InvalidOperationException("Stop the engine match before loading a FEN.");
 
-            ClearLoadedGameMetadata();
-            _board = ChessBoard.LoadFromFen((fen ?? string.Empty).Trim(), AutoEndgameRules.All);
+            var board=ChessBoard.LoadFromFen((fen??"").Trim(),AutoEndgameRules.All);
+            SaveStudy();ClearLoadedGameMetadata();_board=board;
             ClearSelection();
             ResetDragState(clearSelection: false);
             ClearAnalysisArrows();
@@ -3243,40 +3033,7 @@ namespace ChessKit
             if (_matchRunning)
                 throw new InvalidOperationException("Stop the engine match before loading a PGN.");
 
-            Dictionary<string, string> headers = ParsePgnHeaders(pgnText);
-            string normalized = NormalizeClipboardPgn(pgnText);
-            if (string.IsNullOrWhiteSpace(normalized))
-                throw new InvalidOperationException("Clipboard does not contain any PGN moves.");
-
-            _loadedGameWhiteName = GetPgnHeaderValue(headers, "White", "White");
-            _loadedGameBlackName = GetPgnHeaderValue(headers, "Black", "Black");
-            _loadedGameResult = NormalizePgnResult(GetPgnHeaderValue(headers, "Result", "*"));
-            _loadedGameTimeControlKey = GetPgnHeaderValue(headers, "TimeControl", "Analysis");
-            _loadedGameMetadataActive = true;
-
-            _board = CreateNewBoard();
-            ClearSelection();
-            ResetDragState(clearSelection: false);
-            ClearAnalysisArrows();
-            ClearAnalysisVariations();
-            ResetHistory();
-
-            foreach (string token in TokenizePgnMoves(normalized))
-            {
-                if (IsPgnHeaderOrResult(token))
-                    continue;
-
-                Move move = ResolvePgnMoveToken(token);
-                string moveText = FormatMoveText(move);
-                _board.Move(move);
-                PushHistory(moveText, move);
-            }
-
-            SyncStatus();
-            JumpToHistory(0);
-            RefreshMatchConfigButtons();
-            Invalidate();
-            EmitSnapshot();
+            LoadStudy(Study.Parse(pgnText));
         }
 
         private void ClearLoadedGameMetadata()
@@ -3285,6 +3042,8 @@ namespace ChessKit
             _loadedGameBlackName = "Black";
             _loadedGameResult = "*";
             _loadedGameTimeControlKey = "Analysis";
+            _whiteSeat=_blackSeat=null;
+            _whiteElo=_blackElo=0;
             _loadedGameMetadataActive = false;
         }
 
@@ -3296,47 +3055,23 @@ namespace ChessKit
 
         private static Move? ResolveMoveTokenForBoard(ChessBoard board, string token)
         {
-            string normalizedToken = NormalizeMoveToken(token);
+            string normalizedToken = NormalizeMoveToken(token).TrimEnd('+','#','$');
             var legalMoves = board.Moves(false, true);
 
             Move? sanMatch = legalMoves.FirstOrDefault(m =>
-                string.Equals(NormalizeMoveToken(m.San ?? string.Empty), normalizedToken, StringComparison.OrdinalIgnoreCase));
+                string.Equals(NormalizeMoveToken(m.San ?? string.Empty).TrimEnd('+','#','$'), normalizedToken, StringComparison.Ordinal));
             if (sanMatch != null)
                 return sanMatch;
 
-            return legalMoves.FirstOrDefault(m =>
+            var coordinate=legalMoves.FirstOrDefault(m =>
                 string.Equals(ToUciMove(m), normalizedToken, StringComparison.OrdinalIgnoreCase));
-        }
-
-        private static string NormalizeClipboardPgn(string text)
-        {
-            if (string.IsNullOrWhiteSpace(text))
-                return string.Empty;
-
-            string normalized = text.Replace("\r", " ").Replace("\n", " ");
-            normalized = Regex.Replace(normalized, @"\{[^}]*\}", " ");
-            normalized = Regex.Replace(normalized, @";[^\n\r]*", " ");
-            normalized = Regex.Replace(normalized, @"\([^)]*\)", " ");
-            normalized = Regex.Replace(normalized, @"\[[^\]]*\]", " ");
-            normalized = Regex.Replace(normalized, @"\$\d+", " ");
-            return Regex.Replace(normalized, @"\s+", " ").Trim();
-        }
-
-        private static Dictionary<string, string> ParsePgnHeaders(string text)
-        {
-            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (string.IsNullOrWhiteSpace(text))
-                return headers;
-
-            foreach (Match match in Regex.Matches(text, @"\[(?<key>[A-Za-z0-9_]+)\s+""(?<value>(?:\\.|[^""])*)""\]"))
-            {
-                string key = match.Groups["key"].Value.Trim();
-                string value = match.Groups["value"].Value.Replace("\\\"", "\"").Replace("\\\\", "\\").Trim();
-                if (!string.IsNullOrWhiteSpace(key))
-                    headers[key] = value;
-            }
-
-            return headers;
+            if(coordinate!=null)return coordinate;
+            // Historical PGNs sometimes include a redundant source file or rank.
+            var extra=Regex.Match(normalizedToken,@"^([NBRQK])([a-h1-8])([x]?[a-h][1-8])$");
+            if(!extra.Success)return null;
+            var matching=legalMoves.Where(m=>PositionToSquare(m.OriginalPosition).Contains(extra.Groups[2].Value)
+                && NormalizeMoveToken(m.San??"").TrimEnd('+','#','$')==extra.Groups[1].Value+extra.Groups[3].Value).ToArray();
+            return matching.Length==1?matching[0]:null;
         }
 
         private static string GetPgnHeaderValue(Dictionary<string, string> headers, string key, string fallback)
@@ -3344,23 +3079,6 @@ namespace ChessKit
             return headers.TryGetValue(key, out string? value) && !string.IsNullOrWhiteSpace(value)
                 ? value.Trim()
                 : fallback;
-        }
-
-        private static IEnumerable<string> TokenizePgnMoves(string normalizedPgn)
-        {
-            foreach (string rawToken in normalizedPgn.Split(' ', StringSplitOptions.RemoveEmptyEntries))
-            {
-                string token = rawToken.Trim();
-                if (string.IsNullOrWhiteSpace(token))
-                    continue;
-
-                if (Regex.IsMatch(token, @"^\d+\.(\.\.)?$"))
-                    continue;
-
-                token = Regex.Replace(token, @"^\d+\.(\.\.)?", string.Empty);
-                if (!string.IsNullOrWhiteSpace(token))
-                    yield return token;
-            }
         }
 
         private static bool IsPgnHeaderOrResult(string token)
@@ -3416,39 +3134,36 @@ namespace ChessKit
 
         private static string BuildPgn(ArchivedMatchGame game)
         {
-            return BuildPgn(game.WhiteName, game.BlackName, game.TimeControlKey, game.Result, game.SavedAtUtc, game.MoveTexts);
+            return BuildPgn(game.WhiteName, game.BlackName, game.TimeControlKey, game.Result, game.SavedAtUtc, game.MoveTexts, ChessNotation.InitialFen, EngineSeat.Unknown, EngineSeat.Unknown);
         }
 
-        private static string BuildPgn(string whiteName, string blackName, string timeControlKey, string result, DateTime savedAtUtc, IReadOnlyList<string> moveTexts)
+        private static string BuildPgn(string whiteName, string blackName, string timeControlKey, string result, DateTime savedAtUtc,
+            IReadOnlyList<string> moveTexts, string startFen = ChessNotation.InitialFen, EngineSeat? whiteEngine=null, EngineSeat? blackEngine=null,int whiteElo=0,int blackElo=0)
         {
             var builder = new StringBuilder();
             string normalizedResult = NormalizePgnResult(result);
             string dateText = savedAtUtc.ToString("yyyy.MM.dd", CultureInfo.InvariantCulture);
 
             builder.AppendLine("[Event \"Chess Kit Engine Match\"]");
-            builder.AppendLine("[Site \"Chess Kit Analysis Board\"]");
+            builder.AppendLine("[Site \"ChessKit Studio\"]");
             builder.AppendLine($"[Date \"{dateText}\"]");
             builder.AppendLine("[Round \"-\"]");
             builder.AppendLine($"[White \"{EscapePgnHeader(whiteName)}\"]");
             builder.AppendLine($"[Black \"{EscapePgnHeader(blackName)}\"]");
             builder.AppendLine($"[Result \"{normalizedResult}\"]");
             builder.AppendLine($"[TimeControl \"{EscapePgnHeader(timeControlKey)}\"]");
+            if(whiteEngine==null&&whiteElo>0)builder.AppendLine($"[WhiteElo \"{whiteElo}\"]");
+            if(blackEngine==null&&blackElo>0)builder.AppendLine($"[BlackElo \"{blackElo}\"]");
+            whiteEngine?.Write(builder,true);
+            blackEngine?.Write(builder,false);
+            ChessNotation.AppendSetup(builder, startFen);
             builder.AppendLine();
 
-            for (int i = 0; i < moveTexts.Count; i += 2)
+            for (int i = 0; i < moveTexts.Count; i++)
             {
-                int moveNumber = (i / 2) + 1;
-                builder.Append(moveNumber.ToString(CultureInfo.InvariantCulture));
-                builder.Append(".");
-                builder.Append(moveTexts[i]);
-
-                if (i + 1 < moveTexts.Count)
-                {
-                    builder.Append(' ');
-                    builder.Append(moveTexts[i + 1]);
-                }
-
-                builder.Append(' ');
+                var turn = ChessNotation.Turn(startFen, i+1);
+                if (turn.White || i == 0) builder.Append(turn.Number).Append(turn.White ? "." : "...");
+                builder.Append(moveTexts[i]).Append(' ');
             }
 
             builder.Append(normalizedResult);
@@ -3492,48 +3207,9 @@ namespace ChessKit
 
         private void RefreshMoveGrid()
         {
-            _suppressGridSelection = true;
-            _movesGrid.CurrentCell = null;
-            _movesGrid.Rows.Clear();
-
-            AddVariationRowsForParent(0);
-            for (int pairStart = 1; pairStart < _history.Count; pairStart += 2)
-            {
-                int moveNumber = ((pairStart - 1) / 2) + 1;
-                string whiteMove = FormatMoveGridText(pairStart);
-                string blackMove = pairStart + 1 < _history.Count ? FormatMoveGridText(pairStart + 1) : string.Empty;
-                int rowIndex = _movesGrid.Rows.Add(moveNumber.ToString() + ".", whiteMove, blackMove);
-                _movesGrid.Rows[rowIndex].Cells[1].Tag = pairStart;
-                if (pairStart + 1 < _history.Count)
-                    _movesGrid.Rows[rowIndex].Cells[2].Tag = pairStart + 1;
-                ApplyMoveCellAnalysisStyle(_movesGrid.Rows[rowIndex].Cells[1], pairStart);
-                if (pairStart + 1 < _history.Count)
-                    ApplyMoveCellAnalysisStyle(_movesGrid.Rows[rowIndex].Cells[2], pairStart + 1);
-
-                AddVariationRowsForParent(pairStart);
-                if (pairStart + 1 < _history.Count)
-                    AddVariationRowsForParent(pairStart + 1);
-            }
-
-            _movesGrid.ClearSelection();
-            if (_historyIndex > 0)
-            {
-                int colIndex = ((_historyIndex - 1) % 2 == 0) ? 1 : 2;
-                DataGridViewRow? row = _movesGrid.Rows
-                    .Cast<DataGridViewRow>()
-                    .FirstOrDefault(candidate => candidate.Cells[colIndex].Tag is int ply && ply == _historyIndex);
-                if (row != null)
-                {
-                    if (colIndex >= 0 && colIndex < row.Cells.Count)
-                    {
-                        _movesGrid.CurrentCell = row.Cells[colIndex];
-                        row.Cells[colIndex].Selected = true;
-                    }
-                }
-            }
-
+            if(_reportMode)return;
             UpdateMoveNavButtons();
-            _suppressGridSelection = false;
+            if(_mainLine!=null && _activeSidebarTab==_movesTab && !_tutoring)TreeRows();
         }
 
         private void UpdateMoveNavButtons()
@@ -3542,178 +3218,6 @@ namespace ChessKit
             _stepBackButton.Enabled = _historyIndex > 0;
             _stepForwardButton.Enabled = _historyIndex < _history.Count - 1;
             _jumpEndButton.Enabled = _historyIndex < _history.Count - 1;
-        }
-
-        // Fast path for a clean forward move append (no truncation, no variations):
-        // append just the new move's cell instead of rebuilding the whole grid. The
-        // full RefreshMoveGrid is O(n) per move -> O(n^2) over a game, which is what
-        // made analysis-board self-play lag worse with every move.
-        private void AppendMoveToGrid(int ply)
-        {
-            _suppressGridSelection = true;
-            DataGridViewCell currentCell;
-            if ((ply % 2) == 1)
-            {
-                // White move: start a new move-number row.
-                int moveNumber = ((ply - 1) / 2) + 1;
-                int rowIndex = _movesGrid.Rows.Add(moveNumber.ToString() + ".", FormatMoveGridText(ply), string.Empty);
-                currentCell = _movesGrid.Rows[rowIndex].Cells[1];
-                currentCell.Tag = ply;
-                ApplyMoveCellAnalysisStyle(currentCell, ply);
-            }
-            else
-            {
-                // Black move: fill the black cell of the last (white-move) row.
-                int lastRow = _movesGrid.Rows.Count - 1;
-                currentCell = _movesGrid.Rows[lastRow].Cells[2];
-                currentCell.Value = FormatMoveGridText(ply);
-                currentCell.Tag = ply;
-                ApplyMoveCellAnalysisStyle(currentCell, ply);
-            }
-
-            _movesGrid.ClearSelection();
-            currentCell.Selected = true;
-            _movesGrid.CurrentCell = currentCell;
-
-            UpdateMoveNavButtons();
-            _suppressGridSelection = false;
-        }
-
-        private void ApplyMoveGridSelectionToBoard()
-        {
-            if (_suppressGridSelection || _movesGrid.CurrentCell == null)
-                return;
-
-            DataGridViewCell cell = _movesGrid.CurrentCell;
-            if (cell.RowIndex < 0 || cell.ColumnIndex < 1)
-                return;
-
-            if (_movesGrid.Rows[cell.RowIndex].Tag is VariationLine)
-                return;
-
-            if (cell.Tag is not int targetHistoryIndex)
-                return;
-
-            if (targetHistoryIndex < 1 || targetHistoryIndex >= _history.Count || targetHistoryIndex == _historyIndex)
-                return;
-
-            JumpToHistory(targetHistoryIndex);
-        }
-
-        private void AddVariationRowsForParent(int parentIndex)
-        {
-            if (!_variationsByParentIndex.TryGetValue(parentIndex, out var lines) || lines.Count == 0)
-                return;
-
-            foreach (VariationLine line in lines.Where(line => line.Entries.Count > 0))
-            {
-                string indicator = parentIndex == _historyIndex ? "v" : ">";
-                int rowIndex = _movesGrid.Rows.Add(indicator, BuildVariationPreview(line), string.Empty);
-                DataGridViewRow row = _movesGrid.Rows[rowIndex];
-                row.Tag = line;
-                row.Height = Math.Max(row.Height, 30);
-                GameAnalysisMoveResult? rowAnalysis = GetWorstVariationAnalysis(line);
-                foreach (DataGridViewCell cell in row.Cells)
-                {
-                    if (rowAnalysis != null)
-                    {
-                        ApplyMoveCellAnalysisStyle(cell, rowAnalysis);
-                        cell.Style.BackColor = Blend(cell.Style.BackColor, Color.FromArgb(38, 36, 44), 0.45f);
-                    }
-                    else
-                    {
-                        cell.Style.BackColor = Color.FromArgb(38, 36, 44);
-                        cell.Style.ForeColor = Color.FromArgb(205, 186, 235);
-                        cell.Style.SelectionBackColor = Color.FromArgb(76, 58, 110);
-                        cell.Style.SelectionForeColor = Color.White;
-                    }
-
-                    cell.ToolTipText = "Click to make this variation the main line.";
-                }
-            }
-        }
-
-        private string BuildVariationPreview(VariationLine line)
-        {
-            var parts = new List<string>();
-            int parentIndex = line.ParentIndex;
-            for (int i = 0; i < Math.Min(8, line.Entries.Count); i++)
-            {
-                int ply = parentIndex + 1 + i;
-                string moveText = FormatVariationMoveText(line, i);
-                if (string.IsNullOrWhiteSpace(moveText))
-                    continue;
-
-                int moveNumber = ((ply - 1) / 2) + 1;
-                if (ply % 2 == 1)
-                    parts.Add($"{moveNumber.ToString(CultureInfo.InvariantCulture)}.{moveText}");
-                else if (i == 0)
-                    parts.Add($"{moveNumber.ToString(CultureInfo.InvariantCulture)}...{moveText}");
-                else
-                    parts.Add(moveText);
-            }
-
-            string preview = string.Join(" ", parts);
-            if (line.Entries.Count > 8)
-                preview += " ...";
-            return preview;
-        }
-
-        private string FormatVariationMoveText(VariationLine line, int offset)
-        {
-            if (offset < 0 || offset >= line.Entries.Count)
-                return string.Empty;
-
-            string moveText = StripResultSuffix(line.Entries[offset].MoveText ?? string.Empty);
-            if (!line.AnalysisByOffset.TryGetValue(offset, out GameAnalysisMoveResult? analysis))
-                return moveText;
-
-            string evalText = FormatCompactAnalysisEval(analysis);
-            string classText = FormatCompactAnalysisClass(analysis.Classification);
-            if (string.IsNullOrWhiteSpace(evalText))
-                return $"{moveText} {classText}";
-
-            return $"{moveText} {evalText} {classText}";
-        }
-
-        private static GameAnalysisMoveResult? GetWorstVariationAnalysis(VariationLine line)
-        {
-            return line.AnalysisByOffset.Values
-                .OrderByDescending(analysis => AnalysisSeverity(analysis.Classification))
-                .FirstOrDefault();
-        }
-
-        private static int AnalysisSeverity(string classification)
-        {
-            return classification switch
-            {
-                "Blunder" => 7,
-                "Miss" => 6,
-                "Mistake" => 5,
-                "Inaccuracy" => 4,
-                "Ok" => 3,
-                "Good" => 2,
-                "Best" => 1,
-                "Book" => 1,
-                _ => 0
-            };
-        }
-
-        private string FormatMoveGridText(int plyIndex)
-        {
-            if (plyIndex <= 0 || plyIndex >= _history.Count)
-                return string.Empty;
-
-            string moveText = _history[plyIndex].MoveText ?? string.Empty;
-            if (!_moveAnalysisByPly.TryGetValue(plyIndex, out GameAnalysisMoveResult? analysis))
-                return moveText;
-
-            string evalText = FormatCompactAnalysisEval(analysis);
-            string classText = FormatCompactAnalysisClass(analysis.Classification);
-            if (string.IsNullOrWhiteSpace(evalText))
-                return $"{moveText}  {classText}";
-
-            return $"{moveText}  {evalText}  {classText}";
         }
 
         private static string FormatCompactAnalysisEval(GameAnalysisMoveResult analysis)
@@ -3733,77 +3237,6 @@ namespace ChessKit
             };
         }
 
-        private void ApplyMoveCellAnalysisStyle(DataGridViewCell cell, int plyIndex)
-        {
-            if (!_moveAnalysisByPly.TryGetValue(plyIndex, out GameAnalysisMoveResult? analysis))
-                return;
-
-            ApplyMoveCellAnalysisStyle(cell, analysis);
-        }
-
-        private static void ApplyMoveCellAnalysisStyle(DataGridViewCell cell, GameAnalysisMoveResult analysis)
-        {
-            Color back;
-            Color fore;
-            switch (analysis.Classification)
-            {
-                case "Book":
-                    back = Color.FromArgb(28, 42, 64);
-                    fore = Color.FromArgb(148, 190, 255);
-                    break;
-                case "Best":
-                    back = Color.FromArgb(26, 58, 40);
-                    fore = Color.FromArgb(142, 236, 178);
-                    break;
-                case "Good":
-                    back = Color.FromArgb(28, 52, 68);
-                    fore = Color.FromArgb(128, 210, 255);
-                    break;
-                case "Ok":
-                    back = Color.FromArgb(48, 48, 42);
-                    fore = Color.FromArgb(225, 225, 205);
-                    break;
-                case "Miss":
-                    back = Color.FromArgb(50, 34, 68);
-                    fore = Color.FromArgb(213, 174, 255);
-                    break;
-                case "Inaccuracy":
-                    back = Color.FromArgb(52, 42, 24);
-                    fore = Color.FromArgb(255, 201, 94);
-                    break;
-                case "Mistake":
-                    back = Color.FromArgb(62, 36, 26);
-                    fore = Color.FromArgb(255, 159, 96);
-                    break;
-                case "Blunder":
-                    back = Color.FromArgb(66, 28, 34);
-                    fore = Color.FromArgb(255, 120, 136);
-                    break;
-                default:
-                    back = Color.FromArgb(40, 40, 44);
-                    fore = Color.FromArgb(210, 210, 215);
-                    break;
-            }
-
-            cell.Style.BackColor = back;
-            cell.Style.ForeColor = fore;
-            cell.Style.SelectionBackColor = Color.FromArgb(
-                Math.Min(255, back.R + 32),
-                Math.Min(255, back.G + 48),
-                Math.Min(255, back.B + 64));
-            cell.Style.SelectionForeColor = Color.White;
-            cell.ToolTipText = BuildMoveAnalysisTooltip(analysis);
-        }
-
-        private static Color Blend(Color foreground, Color background, float amount)
-        {
-            amount = Math.Clamp(amount, 0f, 1f);
-            int r = (int)Math.Round(foreground.R + ((background.R - foreground.R) * amount));
-            int g = (int)Math.Round(foreground.G + ((background.G - foreground.G) * amount));
-            int b = (int)Math.Round(foreground.B + ((background.B - foreground.B) * amount));
-            return Color.FromArgb(r, g, b);
-        }
-
         private static string BuildMoveAnalysisTooltip(GameAnalysisMoveResult analysis)
         {
             string eval = FormatCompactAnalysisEval(analysis);
@@ -3821,6 +3254,7 @@ namespace ChessKit
 
             _board = ChessBoard.LoadFromFen(_history[index].Fen, AutoEndgameRules.All);
             _historyIndex = index;
+            ClearAnalysisArrows();ClearAnalysisVariations();
             ClearSelection();
             ResetDragState(clearSelection: false);
             SyncStatus();
@@ -3932,17 +3366,17 @@ namespace ChessKit
             DialogResult result = MessageBox.Show(
                 this,
                 "Clear the move list and all saved variations?",
-                "Clear analysis board moves",
+                "Clear Studio moves",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2);
             if (result != DialogResult.Yes)
                 return;
 
+            if(!CanLeaveStudy())return;
             ClearLoadedGameMetadata();
             _moveAnalysisByPly.Clear();
-            _variationsByParentIndex.Clear();
-            _history.RemoveRange(1, _history.Count - 1);
+            _history.RemoveRange(1,_history.Count-1);StartTree();
             ClearSelection();
             ResetDragState(clearSelection: false);
             ClearAnalysisArrows();
@@ -3956,6 +3390,7 @@ namespace ChessKit
 
         private void EmitSnapshot()
         {
+            if (_reportMode) return;
             bool isShown = Visible && WindowState != FormWindowState.Minimized;
             bool isEffectivelyVisible = isShown && IsEffectivelyVisibleOnScreen();
             SnapshotChanged?.Invoke(new AnalysisBoardSnapshot
@@ -4036,6 +3471,7 @@ namespace ChessKit
 
         private void LayoutControls()
         {
+            if (_reportMode) { LayoutReportBoard(); return; }
             int margin = Dpi.Scale(this, 16);
             int top = Dpi.Scale(this, 14);
             int buttonHeight = ControlHeight(_resetButton.Font, 8, 32);
@@ -4046,64 +3482,89 @@ namespace ChessKit
             int navHeight = ControlHeight(_jumpStartButton.Font, 9, 38);
             int movesHeaderHeight = ControlHeight(_movesHeaderLabel.Font, 6, 32);
             int gridRowHeight = ControlHeight(_movesGrid.DefaultCellStyle.Font, 6, 28);
-            int spacing = Dpi.Scale(this, 8);
-            int sidebarWidth = Dpi.Scale(this, 270);
-            int fenHeight = Dpi.Scale(this, 34);
-            int turnHeight = ControlHeight(_turnLabel.Font, 6, 26);
-            int bottomMargin = Dpi.Scale(this, 18);
+            int S(int n) => Dpi.Scale(this, n);
+            int gap = S(6);
+            int turnHeight = ControlHeight(_turnLabel.Font, 6, 30);
+            int fenTop = ClientSize.Height - S(12) - _fenTextBox.PreferredHeight;
+            int boardTop = top + buttonHeight + S(22);
+            int boardInfoHeight = S(32), boardInfoGap = S(5);
+            int inlineEvalWidth = S(_evalStyle.Width(true)), evalGap = S(9);
+            int railGap = S(14);
+            int rightTools = inlineEvalWidth + evalGap + railGap + 10;
+            int availableHeight = fenTop - S(36) - turnHeight - boardTop - 2 * (boardInfoHeight + boardInfoGap);
+            int availableWidth = ClientSize.Width - margin * 2 - S(382) - rightTools;
+            int boardSize = Math.Max(S(320), Math.Min(availableWidth, availableHeight)) / 8 * 8;
+            int railWidth = Math.Min(S(612), ClientSize.Width - margin * 2 - boardSize - rightTools);
+            int contentWidth = boardSize + rightTools + railWidth;
+            margin = (ClientSize.Width - contentWidth) / 2;
+
             _movesGrid.RowTemplate.Height = gridRowHeight;
             foreach (DataGridViewRow row in _movesGrid.Rows)
-                row.Height = gridRowHeight;
+                if (row.Height != gridRowHeight) row.Height = gridRowHeight;
 
-            int commandX = margin;
-            int commandY = top;
-            void PlaceCommand(Button button, int width)
+            int commandX = margin + contentWidth;
+            void Tool(Button b, int width = 38)
             {
-                if (commandX > margin && commandX + width > ClientSize.Width - margin)
-                {
-                    commandX = margin;
-                    commandY += buttonHeight + spacing;
-                }
-
-                button.SetBounds(commandX, commandY, width, buttonHeight);
-                commandX = button.Right + spacing;
+                commandX -= S(width);
+                b.SetBounds(commandX, top, S(width), buttonHeight);
+                commandX -= gap;
             }
+            Tool(_restoreSizeButton);
+            Tool(_windows);
+            Tool(_matchAnalyzeGameButton, 136);
+            Tool(_profileTool);
+            Tool(_localTool, 104);
+            Tool(_bookToggleButton);
+            Tool(_mirrorButton);
+            Tool(_flipButton);
+            commandX -= S(16);
+            Tool(_clipboardButton);
+            Tool(_undoButton);
+            Tool(_resetButton);
 
-            PlaceCommand(_resetButton, Dpi.Scale(this, 90));
-            PlaceCommand(_undoButton, Dpi.Scale(this, 90));
-            PlaceCommand(_clipboardButton, Dpi.Scale(this, 116));
-            PlaceCommand(_matchAnalyzeGameButton, Dpi.Scale(this, 204));
-            PlaceCommand(_flipButton, Dpi.Scale(this, 90));
-            PlaceCommand(_mirrorButton, Dpi.Scale(this, 124));
-            PlaceCommand(_bookToggleButton, Dpi.Scale(this, 116));
-            PlaceCommand(_restoreSizeButton, Dpi.Scale(this, 186));
-
-            int fenTop = ClientSize.Height - bottomMargin - fenHeight;
-            _fenTextBox.SetBounds(margin, fenTop, ClientSize.Width - margin * 2, fenHeight);
-            _turnLabel.SetBounds(margin, fenTop - turnHeight - Dpi.Scale(this, 8), Dpi.Scale(this, 240), turnHeight);
-
-            int boardTop = Math.Max(_resetButton.Bottom, _restoreSizeButton.Bottom) + Dpi.Scale(this, 18);
-            int boardInfoHeight = Dpi.Scale(this, 34);
-            int boardInfoGap = Dpi.Scale(this, 4);
-            int availableHeight = Math.Max(Dpi.Scale(this, 320), _turnLabel.Top - boardTop - Dpi.Scale(this, 10) - boardInfoHeight * 2 - boardInfoGap * 2);
-            int inlineEvalWidth = Dpi.Scale(this, 50);
-            int evalGap = Dpi.Scale(this, 8);
-            int availableWidth = Math.Max(Dpi.Scale(this, 320), ClientSize.Width - margin * 3 - sidebarWidth - inlineEvalWidth - evalGap);
-            int boardSize = Math.Min(availableWidth, availableHeight);
+            _fenTextBox.SetBounds(margin + S(44), fenTop, contentWidth - S(44), _fenTextBox.PreferredHeight);
+            _turnLabel.SetBounds(margin, fenTop - turnHeight - S(12), S(140), turnHeight);
             _boardTopInfoRect = new Rectangle(margin, boardTop, boardSize, boardInfoHeight);
             _boardRect = new Rectangle(margin, _boardTopInfoRect.Bottom + boardInfoGap, boardSize, boardSize);
+            int replayWidth = Dpi.Scale(this, 140);
+            _moveReplayButton.SetBounds(_boardRect.Right - replayWidth, _turnLabel.Top, replayWidth, turnHeight);
+            int coachWidth = Dpi.Scale(this, 106);
+            _coachToggle.SetBounds(_moveReplayButton.Left - coachWidth - Dpi.Scale(this, 6), _turnLabel.Top, coachWidth, turnHeight);
+            _turnLabel.Width = Math.Min(Dpi.Scale(this, 140), Math.Max(1, _coachToggle.Left - margin - Dpi.Scale(this, 4)));
             _boardBottomInfoRect = new Rectangle(margin, _boardRect.Bottom + boardInfoGap, boardSize, boardInfoHeight);
 
             Rectangle boardPanel = GetBoardPanelRect();
-            _evalBarRect = new Rectangle(boardPanel.Right + evalGap, boardPanel.Top, inlineEvalWidth, boardPanel.Height);
-            int sidebarLeft = _evalBarRect.Right + Dpi.Scale(this, 10);
-            int sidebarWidthActual = Math.Max(Dpi.Scale(this, 220), ClientSize.Width - sidebarLeft - margin);
-            _sidebarRect = new Rectangle(sidebarLeft, boardPanel.Top, sidebarWidthActual, boardPanel.Height);
-
-            int visibleAnalysisRows = Math.Max(_analysisLineCount, 3);
-            int analysisPanelMinHeight = Dpi.Scale(this, 262) + (visibleAnalysisRows * Math.Max(24, TextHeight(_analysisEngineLabel.Font) + 4));
-            int analysisPanelHeight = Math.Min(Dpi.Scale(this, 430), Math.Max(analysisPanelMinHeight, _sidebarRect.Height / 4));
-            _analysisPanelRect = new Rectangle(_sidebarRect.Left + Dpi.Scale(this, 12), _sidebarRect.Top + Dpi.Scale(this, 12), _sidebarRect.Width - Dpi.Scale(this, 24), analysisPanelHeight);
+            _evalBarRect = new Rectangle(boardPanel.Right + evalGap, _boardRect.Top, inlineEvalWidth, _boardRect.Height);
+            int sidebarLeft = _evalBarRect.Right + railGap;
+            _sidebarRect = new Rectangle(sidebarLeft, boardPanel.Top, railWidth, _turnLabel.Top - S(8) - boardPanel.Top);
+            int navTop = _sidebarRect.Bottom - navHeight - S(12);
+            int panelTop = _sidebarRect.Top + S(12);
+            Button[] tabs = [_analysisTab, _matchTab, _movesTab, _bookTab];
+            int tabCount = _openingBookEnabled ? 4 : 3;
+            if (!_openingBookEnabled && _activeSidebarTab == _bookTab) _activeSidebarTab = _analysisTab;
+            int tabGap = Dpi.Scale(this, 4);
+            int tabWidth = (_sidebarRect.Width - Dpi.Scale(this, 24) - (tabCount - 1) * tabGap) / tabCount;
+            for (int i = 0; i < tabs.Length; i++)
+            {
+                var tab = tabs[i];
+                tab.Visible = !_tutoring && i < tabCount;
+                if (i >= tabCount) continue;
+                tab.SetBounds(_sidebarRect.Left + Dpi.Scale(this, 12) + i * (tabWidth + tabGap), panelTop, tabWidth, buttonHeight);
+                UpdateAnalysisModeButton(tab, tab == _activeSidebarTab);
+            }
+            panelTop += buttonHeight + Dpi.Scale(this, 8);
+            int slotHeight = navTop - panelTop - Dpi.Scale(this, 8);
+            bool analysisVisible = !_tutoring && _activeSidebarTab == _analysisTab;
+            bool matchVisible = !_tutoring && _activeSidebarTab == _matchTab;
+            _tutor.Visible = _tutoring;
+            if (_tutoring)
+                _tutor.SetBounds(_sidebarRect.Left + Dpi.Scale(this, 8), _sidebarRect.Top + Dpi.Scale(this, 8),
+                    _sidebarRect.Width - Dpi.Scale(this, 16), navTop - _sidebarRect.Top - Dpi.Scale(this, 16));
+            foreach (Control field in _analysisFields) field.Visible = analysisVisible;
+            foreach (Control field in _matchFields) field.Visible = matchVisible;
+            _movesGrid.Visible = !_tutoring && _activeSidebarTab == _movesTab;
+            _movesHeaderLabel.Visible = false;
+            _analysisPanelRect = new Rectangle(_sidebarRect.Left + Dpi.Scale(this, 12), panelTop, _sidebarRect.Width - Dpi.Scale(this, 24), slotHeight);
 
             int modeTop = _analysisPanelRect.Top + Dpi.Scale(this, 48);
             int modeGap = Dpi.Scale(this, 8);
@@ -4115,7 +3576,7 @@ namespace ChessKit
             int configTop = _analysisWhiteButton.Bottom + Dpi.Scale(this, 10);
             int controlsLeft = _analysisPanelRect.Left + Dpi.Scale(this, 10);
             int controlsWidth = _analysisPanelRect.Width - Dpi.Scale(this, 20);
-            int analysisLabelWidth = Dpi.Scale(this, 88);
+            int analysisLabelWidth = Dpi.Scale(this, controlsWidth < Dpi.Scale(this, 390) ? 50 : 88);
             int depthTop = configTop;
             _analysisDepthLabel.SetBounds(controlsLeft, depthTop, analysisLabelWidth, labelHeight);
             _analysisLinesComboBox.SetBounds(_analysisPanelRect.Right - Dpi.Scale(this, 64), depthTop - 1, Dpi.Scale(this, 54), compactButtonHeight);
@@ -4166,9 +3627,9 @@ namespace ChessKit
             }
             _analysisEngineComboBox.DropDownWidth = Math.Max(_analysisEngineComboBox.Width, Dpi.Scale(this, 260));
 
-            int requiredMatchHeight = Dpi.Scale(this, 86) + matchButtonHeight * 3 + Dpi.Scale(this, 16) + Dpi.Scale(this, 10) + compactButtonHeight * 2 + Dpi.Scale(this, 8) + Dpi.Scale(this, 10) + buttonHeight * 2 + Dpi.Scale(this, 8) + Dpi.Scale(this, 20);
-            int matchPanelHeight = Math.Max(Dpi.Scale(this, 372), requiredMatchHeight);
-            _matchPanelRect = new Rectangle(_sidebarRect.Left + Dpi.Scale(this, 12), _analysisPanelRect.Bottom + Dpi.Scale(this, 12), _sidebarRect.Width - Dpi.Scale(this, 24), matchPanelHeight);
+            _matchPanelRect = new Rectangle(_sidebarRect.Left + Dpi.Scale(this, 12),
+                panelTop,
+                _sidebarRect.Width - Dpi.Scale(this, 24), slotHeight);
 
             int matchPad = Dpi.Scale(this, 10);
             int matchLeft = _matchPanelRect.Left + matchPad;
@@ -4195,8 +3656,8 @@ namespace ChessKit
             int timeSelectorWidth = Math.Min(Dpi.Scale(this, 132), Math.Max(Dpi.Scale(this, 104), matchInnerWidth / 4));
             _matchTimeButton.SetBounds(_matchPanelRect.Right - matchPad - timeSelectorWidth, _matchPanelRect.Top + Dpi.Scale(this, 8), timeSelectorWidth, compactButtonHeight);
             int matchHeaderLabelGap = Dpi.Scale(this, 6);
-            int timeLabelWidth = Dpi.Scale(this, 76);
-            int lengthLabelWidth = Dpi.Scale(this, 90);
+            int timeLabelWidth = Dpi.Scale(this, 40);
+            int lengthLabelWidth = Dpi.Scale(this, 50);
             _matchTimeLabel.SetBounds(_matchTimeButton.Left - matchHeaderLabelGap - timeLabelWidth, _matchPanelRect.Top + Dpi.Scale(this, 10), timeLabelWidth, labelHeight);
             int lengthWidth = Math.Min(Dpi.Scale(this, 112), Math.Max(Dpi.Scale(this, 92), matchInnerWidth / 5));
             _matchLengthButton.SetBounds(_matchTimeLabel.Left - Dpi.Scale(this, 10) - lengthWidth, _matchPanelRect.Top + Dpi.Scale(this, 8), lengthWidth, compactButtonHeight);
@@ -4209,10 +3670,10 @@ namespace ChessKit
             _matchClearPgnButton.SetBounds(matchLeft, _matchCopyGamePgnButton.Bottom + Dpi.Scale(this, 8), matchInnerWidth, buttonHeight);
 
             int movesTop = _matchPanelRect.Bottom + Dpi.Scale(this, 12);
-            if (_openingBookEnabled)
+            if (!_tutoring && _openingBookEnabled && _activeSidebarTab == _bookTab)
             {
-                int bookHeight = Math.Min(Dpi.Scale(this, 182), Math.Max(Dpi.Scale(this, 158), _sidebarRect.Height / 5));
-                _bookPanelRect = new Rectangle(_sidebarRect.Left + Dpi.Scale(this, 12), movesTop, _sidebarRect.Width - Dpi.Scale(this, 24), bookHeight);
+                _bookPanelRect = new Rectangle(_sidebarRect.Left + Dpi.Scale(this, 12), panelTop,
+                    _sidebarRect.Width - Dpi.Scale(this, 24), slotHeight);
                 movesTop = _bookPanelRect.Bottom + Dpi.Scale(this, 14);
             }
             else
@@ -4223,10 +3684,13 @@ namespace ChessKit
             _movesHeaderLabel.SetBounds(_sidebarRect.Left + Dpi.Scale(this, 12), movesTop, _sidebarRect.Width - Dpi.Scale(this, 24), movesHeaderHeight);
 
             int navGap = Dpi.Scale(this, 8);
-            int navTop = _sidebarRect.Bottom - navHeight - Dpi.Scale(this, 12);
+            if (!analysisVisible) _analysisPanelRect = Rectangle.Empty;
+            if (!matchVisible) _matchPanelRect = Rectangle.Empty;
             int navButtonWidth = (_sidebarRect.Width - Dpi.Scale(this, 24) - navGap * 3) / 4;
 
-            _movesGrid.SetBounds(_sidebarRect.Left + Dpi.Scale(this, 12), _movesHeaderLabel.Bottom + Dpi.Scale(this, 8), _sidebarRect.Width - Dpi.Scale(this, 24), navTop - (_movesHeaderLabel.Bottom + Dpi.Scale(this, 8)) - Dpi.Scale(this, 10));
+            ArrangeStudy(!_tutoring&&_activeSidebarTab==_movesTab,panelTop,_sidebarRect.Width-Dpi.Scale(this,24),buttonHeight);
+            int gridTop=panelTop+buttonHeight+Dpi.Scale(this,6);
+            _movesGrid.SetBounds(_sidebarRect.Left + Dpi.Scale(this, 12), gridTop, _sidebarRect.Width - Dpi.Scale(this, 24), navTop - gridTop - Dpi.Scale(this, 10));
             _jumpStartButton.SetBounds(_sidebarRect.Left + Dpi.Scale(this, 12), navTop, navButtonWidth, navHeight);
             _stepBackButton.SetBounds(_jumpStartButton.Right + navGap, navTop, navButtonWidth, navHeight);
             _stepForwardButton.SetBounds(_stepBackButton.Right + navGap, navTop, navButtonWidth, navHeight);
@@ -4246,13 +3710,11 @@ namespace ChessKit
             try
             {
                 var settings = _appSettingsManager.Load();
-                if (settings.AnalysisBoardDefaultSizeVersion < 2 &&
-                    settings.AnalysisBoardWindowWidth <= 1200 &&
-                    settings.AnalysisBoardWindowHeight <= 940)
+                if (settings.AnalysisBoardDefaultSizeVersion < 3)
                 {
-                    settings.AnalysisBoardWindowWidth = 0;
-                    settings.AnalysisBoardWindowHeight = 0;
-                    settings.AnalysisBoardDefaultSizeVersion = 2;
+                    if (settings.AnalysisBoardWindowWidth > settings.AnalysisBoardWindowHeight * 1.9)
+                        settings.AnalysisBoardWindowWidth = settings.AnalysisBoardWindowHeight = 0;
+                    settings.AnalysisBoardDefaultSizeVersion = 3;
                     _appSettingsManager.Save(settings);
                 }
 
@@ -4263,7 +3725,8 @@ namespace ChessKit
                 }
 
                 _applyingSavedWindowSize = true;
-                Size = new Size(settings.AnalysisBoardWindowWidth, settings.AnalysisBoardWindowHeight);
+                Size = ReviewSizing.Fit(Screen.FromPoint(Cursor.Position).WorkingArea, MinimumSize,
+                    new Size(settings.AnalysisBoardWindowWidth, settings.AnalysisBoardWindowHeight), DeviceDpi);
             }
             finally
             {
@@ -4271,13 +3734,8 @@ namespace ChessKit
             }
         }
 
-        private static Size GetDefaultWindowSize(Size minimum)
-        {
-            Rectangle workArea = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
-            int width = Math.Max(minimum.Width, (int)Math.Round(workArea.Width * DefaultWindowScreenRatio));
-            int height = Math.Max(minimum.Height, (int)Math.Round(workArea.Height * DefaultWindowScreenRatio));
-            return new Size(width, height);
-        }
+        private Size GetDefaultWindowSize(Size minimum) =>
+            ReviewSizing.Fit(Screen.FromPoint(Cursor.Position).WorkingArea, minimum, Size.Empty, DeviceDpi);
 
         private void SaveWindowSize()
         {
@@ -4582,12 +4040,12 @@ namespace ChessKit
 
         private static Button CreateButton(string text, EventHandler onClick)
         {
-            var button = new Button
+            var button = new StudioButton
             {
                 Text = text,
                 FlatStyle = FlatStyle.Flat,
-                BackColor = Color.FromArgb(45, 45, 48),
-                ForeColor = Color.White,
+                BackColor = Field,
+                ForeColor = Ink,
                 FlatAppearance =
                 {
                     BorderColor = Color.FromArgb(78, 78, 82),
@@ -4599,43 +4057,13 @@ namespace ChessKit
             return button;
         }
 
-        private static ComboBox CreateSelectorComboBox()
+        private static ComboBox CreateSelectorComboBox() => new StudioSelector
         {
-            var comboBox = new ComboBox
-            {
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = Color.FromArgb(45, 45, 48),
-                ForeColor = Color.White,
-                Font = new Font("Segoe UI", 9f, FontStyle.Regular),
-                DrawMode = DrawMode.OwnerDrawFixed,
-                ItemHeight = 22,
-                IntegralHeight = false,
-                DropDownWidth = 220
-            };
-            comboBox.DrawItem += DrawSelectorComboItem;
-            return comboBox;
-        }
-
-        private static void DrawSelectorComboItem(object? sender, DrawItemEventArgs e)
-        {
-            if (sender is not ComboBox comboBox || e.Index < 0)
-                return;
-
-            bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
-            using var backBrush = new SolidBrush(selected ? Color.FromArgb(60, 60, 64) : Color.FromArgb(45, 45, 48));
-            using var textBrush = new SolidBrush(Color.White);
-            e.Graphics.FillRectangle(backBrush, e.Bounds);
-            string text = comboBox.Items[e.Index]?.ToString() ?? "";
-            var textRect = new Rectangle(e.Bounds.Left + 6, e.Bounds.Top, e.Bounds.Width - 12, e.Bounds.Height);
-            TextRenderer.DrawText(
-                e.Graphics,
-                text,
-                comboBox.Font,
-                textRect,
-                Color.White,
-                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-        }
+            BackColor = Field,
+            ForeColor = Ink,
+            Font = new Font("Segoe UI", 9f),
+            DropDownWidth = 220
+        };
 
         private Button CreateAnalysisModeButton(string text, string mode)
         {
@@ -4664,7 +4092,7 @@ namespace ChessKit
             RefreshAnalysisModeButtons();
             ClearAnalysisArrows();
             ClearAnalysisVariations();
-            SetAnalysisStatus("Select W, B, or W+B to start analysis.");
+            SetAnalysisStatus("Analysis paused");
             AnalysisModeChanged?.Invoke(_analysisMode);
             MatchCommandRequested?.Invoke(AnalysisBoardMatchCommandType.StopRunning);
         }
@@ -4672,6 +4100,7 @@ namespace ChessKit
         private void LoadAnalysisSettings()
         {
             var settings = _appSettingsManager.Load();
+            _tutor.SetLevel(settings.AnalysisBoardCoachLevel);
             _analysisTargetDepth = BuildLimits.ClampDepth(settings.AnalysisBoardDepth <= 0 ? 12 : settings.AnalysisBoardDepth);
             _analysisInfinite = BuildLimits.AllowInfiniteAnalysis && settings.AnalysisBoardInfinite;
             _analysisLineCount = BuildLimits.ClampLines(settings.AnalysisBoardLineCount);
@@ -4699,19 +4128,9 @@ namespace ChessKit
             _matchTimeControlKey = string.IsNullOrWhiteSpace(settings.AnalysisBoardMatchTimeControlKey)
                 ? "3 min"
                 : settings.AnalysisBoardMatchTimeControlKey;
-            _matchBaseSeconds = MatchTimeControls.FirstOrDefault(p => string.Equals(p.Label, _matchTimeControlKey, StringComparison.OrdinalIgnoreCase)).Seconds;
-            if (_matchBaseSeconds <= 0)
-            {
-                _matchTimeControlKey = "3 min";
-                _matchBaseSeconds = 180;
-            }
-            if (_matchBaseSeconds > BuildLimits.MatchMaxSeconds)
-            {
-                var fallback = MatchTimeControls.LastOrDefault(p => p.Seconds <= BuildLimits.MatchMaxSeconds && p.Seconds > 0);
-                _matchTimeControlKey = fallback.Label ?? "1 min";
-                _matchBaseSeconds = fallback.Seconds > 0 ? fallback.Seconds : BuildLimits.MatchMaxSeconds;
-            }
-            _matchBaseSeconds = BuildLimits.ClampMatchSeconds(_matchBaseSeconds);
+            var clock=StudioClock.Match(_matchTimeControlKey)??StudioClock.Match("3 min")??StudioClock.Match("1 min")!;
+            _matchTimeControlKey=clock.MenuKey;
+            _matchBaseSeconds=clock.Initial;
             _matchGameLimit = BuildLimits.ClampMatchGameLimit(settings.AnalysisBoardMatchGameLimit);
 
             if (!string.IsNullOrWhiteSpace(settings.AnalysisBoardMatchWhiteEnginePath))
@@ -4785,6 +4204,7 @@ namespace ChessKit
 
             _mirrorModeEnabled = !_mirrorModeEnabled;
             RefreshMirrorButton();
+            SyncTutorAvailability();
             MirrorModeChanged?.Invoke(_mirrorModeEnabled);
         }
 
@@ -4802,7 +4222,13 @@ namespace ChessKit
 
         private void ToggleOpeningBook()
         {
+            if (_tutoring)
+            {
+                _tutor.ToggleBook();
+                return;
+            }
             _openingBookEnabled = !_openingBookEnabled;
+            _activeSidebarTab = _openingBookEnabled ? _bookTab : _analysisTab;
             AppUsageTelemetryClient.QueueFeatureToggle("opening_book", _openingBookEnabled, "analysis_board");
             RefreshBookButton();
             LayoutControls();
@@ -4867,13 +4293,15 @@ namespace ChessKit
 
         private void RefreshMatchConfigButtons()
         {
+            SyncTutorAvailability();
             _matchToggleButton.Text = _matchRunning ? "Stop Match" : "Start Match";
             _matchToggleButton.Enabled = _matchRunning || !_mirrorModeEnabled;
             _matchPauseButton.Text = _matchPaused ? "Resume" : "Pause";
             _matchPauseButton.Enabled = _matchRunning;
-            _matchWhiteEngineButton.Text = TrimToControlText(_selectedMatchWhiteEngine?.Name ?? "No engine", 18);
-            _matchBlackEngineButton.Text = TrimToControlText(_selectedMatchBlackEngine?.Name ?? "No engine", 18);
+            _matchWhiteEngineButton.Text = _selectedMatchWhiteEngine?.Name ?? "No engine";
+            _matchBlackEngineButton.Text = _selectedMatchBlackEngine?.Name ?? "No engine";
             _matchTimeButton.Text = _matchTimeControlKey;
+            _matchTimeButton.Enabled = !_matchRunning;
             _matchLengthButton.Text = _matchGameLimit <= 0 ? "Unlimited" : _matchGameLimit.ToString(CultureInfo.InvariantCulture);
             _matchCopyMatchPgnButton.Enabled = BuildLimits.AllowMatchPgnExport && _archivedMatchGames.Count > 0;
             _matchAnalyzeGameButton.Enabled = CanAnalyzeCurrentGame();
@@ -5135,13 +4563,27 @@ namespace ChessKit
 
         private void RefreshMatchTimeMenu()
         {
-            _matchTimeMenu.Items.Clear();
-            foreach (var preset in MatchTimeControls.Where(p => p.Seconds <= BuildLimits.MatchMaxSeconds))
+            foreach(var old in _matchTimeMenu.Items.OfType<ToolStripMenuItem>().ToArray())
             {
-                string label = preset.Label;
-                int seconds = preset.Seconds;
-                var item = new ToolStripMenuItem(label)
+                old.DropDown.Dispose();
+                old.Dispose();
+            }
+            _matchTimeMenu.Items.Clear();
+            var groups=new Dictionary<string,ToolStripMenuItem>();
+            foreach (var preset in StudioClock.MatchClocks)
+            {
+                if(!groups.TryGetValue(preset.Group,out var group))
                 {
+                    group=new ToolStripMenuItem(preset.Group){BackColor=Surface,ForeColor=Ink,DropDown=CreateDarkMenu()};
+                    groups.Add(preset.Group,group);
+                    _matchTimeMenu.Items.Add(group);
+                }
+                string label = preset.MenuKey;
+                int seconds = preset.Initial;
+                var item = new ToolStripMenuItem(preset.Label)
+                {
+                    Enabled=!_matchRunning,
+                    ToolTipText=preset.Detail,
                     Checked = string.Equals(_matchTimeControlKey, label, StringComparison.OrdinalIgnoreCase),
                     BackColor = Color.FromArgb(38, 38, 41),
                     ForeColor = Color.White
@@ -5157,7 +4599,7 @@ namespace ChessKit
                     MatchSettingsChanged?.Invoke(GetMatchSettings());
                     Invalidate(_matchPanelRect);
                 };
-                _matchTimeMenu.Items.Add(item);
+                group.DropDownItems.Add(item);
             }
         }
 
@@ -5241,9 +4683,8 @@ namespace ChessKit
 
         private static void UpdateAnalysisModeButton(Button button, bool selected)
         {
-            button.BackColor = selected ? Color.FromArgb(75, 115, 68) : Color.FromArgb(47, 47, 50);
-            button.ForeColor = selected ? Color.White : Color.FromArgb(225, 225, 225);
-            button.FlatAppearance.BorderColor = selected ? Color.FromArgb(112, 170, 94) : Color.FromArgb(82, 82, 86);
+            button.BackColor = selected ? Mint : Field;
+            button.ForeColor = selected ? Canvas : Ink;
         }
 
         private static Button CreateNavButton(string text, EventHandler onClick)
@@ -5294,19 +4735,41 @@ namespace ChessKit
                 : assembly.GetManifestResourceStream(resourceName);
         }
 
-        private void DrawPiece(Graphics g, Piece piece, Rectangle squareRect)
+        private readonly Dictionary<char,Bitmap> _scaledPieces = new();
+        private int _scaledSize;
+        private void ReleaseScaledPieces()
         {
-            char fenChar = piece.ToFenChar();
+            foreach(var item in _scaledPieces.Values) item.Dispose();
+            _scaledPieces.Clear();
+        }
+        private Bitmap ScaledPiece(char fen, Image source, int size)
+        {
+            if (_scaledSize!=size){ ReleaseScaledPieces(); _scaledSize=size; }
+            if (_scaledPieces.TryGetValue(fen,out var cached)) return cached;
+            var bitmap = new Bitmap(size,size,System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            using var paint = Graphics.FromImage(bitmap);
+            paint.PixelOffsetMode=PixelOffsetMode.HighQuality;
+            paint.InterpolationMode=InterpolationMode.HighQualityBicubic;
+            paint.DrawImage(source,0,0,size,size);
+            return _scaledPieces[fen]=bitmap;
+        }
+
+        private void DrawPiece(Graphics g, Piece piece, Rectangle squareRect)
+            =>DrawPieceImage(g,piece.ToFenChar(),squareRect);
+
+        private void DrawPieceImage(Graphics g, char fenChar, Rectangle squareRect, bool cache=true)
+        {
             if (_pieceImages.TryGetValue(fenChar, out var image))
             {
                 int inset = Math.Max(2, squareRect.Width / 18);
                 Rectangle imageRect = Rectangle.Inflate(squareRect, -inset, -inset);
-                g.DrawImage(image, imageRect);
+                if (_localBoard && cache) g.DrawImageUnscaled(ScaledPiece(fenChar,image,imageRect.Width),imageRect.Location);
+                else g.DrawImage(image, imageRect);
                 return;
             }
 
-            string glyph = GetPieceGlyph(piece);
-            using var pieceBrush = new SolidBrush(piece.Color == PieceColor.White ? Color.White : Color.Black);
+            string glyph = PieceGlyph(fenChar);
+            using var pieceBrush = new SolidBrush(char.IsUpper(fenChar) ? Color.White : Color.Black);
             using var outlineBrush = new SolidBrush(Color.FromArgb(80, 0, 0, 0));
             using var centered = new StringFormat
             {
@@ -5333,7 +4796,8 @@ namespace ChessKit
                     Matrix33 = 0.34f
                 };
                 attributes.SetColorMatrix(matrix, System.Drawing.Imaging.ColorMatrixFlag.Default, System.Drawing.Imaging.ColorAdjustType.Bitmap);
-                g.DrawImage(image, imageRect, 0, 0, image.Width, image.Height, GraphicsUnit.Pixel, attributes);
+                Image ghost = _localBoard ? ScaledPiece(fenChar,image,imageRect.Width) : image;
+                g.DrawImage(ghost, imageRect, 0, 0, ghost.Width, ghost.Height, GraphicsUnit.Pixel, attributes);
                 return;
             }
 
@@ -5352,8 +4816,11 @@ namespace ChessKit
         }
 
         private static string GetPieceGlyph(Piece piece)
+            =>PieceGlyph(piece.ToFenChar());
+
+        private static string PieceGlyph(char fenChar)
         {
-            return piece.ToFenChar() switch
+            return fenChar switch
             {
                 'K' => "♔",
                 'Q' => "♕",
@@ -5373,7 +4840,7 @@ namespace ChessKit
 
         private bool TryPerformMoveTo(Position targetSquare)
         {
-            if (_matchRunning)
+            if (_matchRunning || _boardLocked)
                 return false;
 
             var selectedMove = _selectedMoves.FirstOrDefault(m => m.NewPosition == targetSquare);
@@ -5382,14 +4849,27 @@ namespace ChessKit
 
             try
             {
+                if (selectedMove.IsPromotion)
+                {
+                    var choices = _selectedMoves.Where(m => m.NewPosition == targetSquare).ToArray();
+                    if (choices.Length > 1)
+                    {
+                        if (_matchHost != null) { _matchHost.Promote(choices); return true; }
+                        ChoosePromotion(choices);
+                        return true;
+                    }
+                }
+                if(!WithinStudyLimit(selectedMove))throw new InvalidOperationException("Study move limit reached. Save PGN and start another study.");
                 string moveText = FormatMoveText(selectedMove);
                 _board.Move(selectedMove);
                 PushHistory(moveText, selectedMove);
                 ClearSelection();
+                if (_tutoring && !_reportMode) _tutor.Review(selectedMove);
+                if (!_localBoard) PlayAudio.InWindow(this,PlayCue.Study);
                 SyncStatus();
                 Invalidate();
                 EmitSnapshot();
-                QueueAnalysisBoardLiveMoveTelemetry(_board.ToFen());
+                if (!_reportMode) QueueAnalysisBoardLiveMoveTelemetry(_board.ToFen());
                 return true;
             }
             catch (Exception ex)
@@ -5402,7 +4882,7 @@ namespace ChessKit
         private static string FormatMoveText(Move move)
         {
             if (!string.IsNullOrWhiteSpace(move.San))
-                return move.San;
+                return move.San.TrimEnd('$');
 
             string text = PositionToSquare(move.OriginalPosition) + PositionToSquare(move.NewPosition);
             if (move.IsMate)
@@ -5527,7 +5007,8 @@ namespace ChessKit
             if (_pieceImages.TryGetValue(fenChar, out var image))
             {
                 Rectangle imageRect = Rectangle.Inflate(floatingRect, -Math.Max(2, squareSize / 18), -Math.Max(2, squareSize / 18));
-                g.DrawImage(image, imageRect);
+                if (_localBoard) g.DrawImageUnscaled(ScaledPiece(fenChar,image,imageRect.Width),imageRect.Location);
+                else g.DrawImage(image, imageRect);
                 return;
             }
 
@@ -5548,8 +5029,14 @@ namespace ChessKit
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
+            if (disposing && !IsDisposed)
             {
+                AutoSaveStudy();_studyTimer.Dispose();
+                _uiWatchdogTimer?.Dispose();
+                if (_reportMode) _tutor?.Stop();
+                _studioTips.Dispose();
+                _studioTitle.Dispose();
+                _uiFont.Dispose();
                 _bookLookupCts?.Cancel();
                 _bookLookupCts?.Dispose();
 
@@ -5559,6 +5046,9 @@ namespace ChessKit
                 }
 
                 _pieceImages.Clear();
+                ReleaseScaledPieces();
+                _arena?.Dispose();
+                _analysisPromotion?.Dispose();
                 _pieceFont.Dispose();
                 _coordFont.Dispose();
             }
@@ -5568,11 +5058,13 @@ namespace ChessKit
 
         private void AnalysisBoardForm_FormClosing(object? sender, FormClosingEventArgs e)
         {
+            if(e.Cancel || !CanLeaveStudy()){e.Cancel=true;return;}
             if (e.CloseReason == CloseReason.UserClosing)
             {
                 SaveWindowSize();
                 e.Cancel = true;
                 StopAnalysisBoardWorkForHide();
+                _analysisPromotion?.Close();
                 ResetInteractiveUiState();
                 Hide();
                 EmitSnapshot();

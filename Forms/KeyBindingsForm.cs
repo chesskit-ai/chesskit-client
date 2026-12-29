@@ -15,8 +15,8 @@ namespace ChessKit
             _bindings = current.Clone();
             _bindings.Normalize();
 
-            Text = "Key Bindings";
-            ShowIcon = false;
+            Text = "ChessKit  |  Key bindings";
+            StudioVisual.Apply(this,StudioVisual.Board,IconRenderer.Paths.Keyboard);
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.CenterScreen;
@@ -26,9 +26,9 @@ namespace ChessKit
             AutoScaleMode = AutoScaleMode.Dpi;
             ClientSize = new Size(440, 536);
             MinimumSize = new Size(456, 576);
-            BackColor = Color.FromArgb(24, 24, 27);
+            BackColor = Color.FromArgb(19,21,25);
             ForeColor = Color.FromArgb(238, 238, 242);
-            Font = new Font("Segoe UI", 10f);
+            Font = new Font("Segoe UI Semibold", 10f);
 
             _autoMoveKeyBox = new KeyCaptureBox(_bindings.PlayAutoMove, key =>
                 _comboBoxes.Values.Any(combo => Equals(combo.SelectedItem, key))
@@ -36,14 +36,14 @@ namespace ChessKit
 
             var title = new Label
             {
-                Text = "Key Bindings",
+                Text = "Key bindings",
                 AutoSize = false,
-                Left = 20,
-                Top = 18,
+                Left = 22,
+                Top = 14,
                 Width = 380,
                 Height = 32,
-                Font = new Font(Font.FontFamily, 13f, FontStyle.Bold),
-                ForeColor = Color.White
+                Font = new Font(Font.FontFamily, 16f, FontStyle.Bold),
+                ForeColor = StudioVisual.Board
             };
             Controls.Add(title);
 
@@ -63,20 +63,20 @@ namespace ChessKit
 
                 if (command == HotkeyCommand.PlayAutoMove)
                 {
-                    _autoMoveKeyBox.Bounds = new Rectangle(250, y, 130, 30);
+                    _autoMoveKeyBox.Bounds = new Rectangle(260, y, 154, 30);
                     Controls.Add(_autoMoveKeyBox);
                     y += 38;
                     continue;
                 }
 
-                var combo = new ComboBox
+                var combo = new StudioSelector
                 {
-                    Left = 250,
+                    Left = 260,
                     Top = y,
-                    Width = 130,
+                    Width = 154,
                     Height = 30,
                     DropDownStyle = ComboBoxStyle.DropDownList,
-                    BackColor = Color.FromArgb(42, 42, 46),
+                    BackColor = Color.FromArgb(42,48,58),
                     ForeColor = Color.White,
                     FlatStyle = FlatStyle.Flat
                 };
@@ -93,7 +93,7 @@ namespace ChessKit
             {
                 Left = 24,
                 Top = y + 4,
-                Width = 360,
+                Width = 390,
                 Height = 34,
                 ForeColor = Color.FromArgb(180, 185, 195)
             };
@@ -115,12 +115,12 @@ namespace ChessKit
             };
             Controls.Add(resetButton);
 
-            var cancelButton = CreateButton("Cancel", 180, buttonTop, 90);
+            var cancelButton = CreateButton("Cancel", 224, buttonTop, 90);
             cancelButton.Anchor = AnchorStyles.Left | AnchorStyles.Bottom;
             cancelButton.Click += (_, _) => DialogResult = DialogResult.Cancel;
             Controls.Add(cancelButton);
 
-            _saveButton = CreateButton("Save", 290, buttonTop, 90, primary: true);
+            _saveButton = CreateButton("Save", 324, buttonTop, 90, primary: true);
             _saveButton.Anchor = AnchorStyles.Left | AnchorStyles.Bottom;
             _saveButton.Click += (_, _) =>
             {
@@ -190,7 +190,7 @@ namespace ChessKit
 
         private Button CreateButton(string text, int x, int y, int width, bool primary = false)
         {
-            return new Button
+            return new AnalysisBoardForm.StudioButton
             {
                 Text = text,
                 Left = x,
@@ -198,8 +198,8 @@ namespace ChessKit
                 Width = width,
                 Height = 42,
                 FlatStyle = FlatStyle.Flat,
-                BackColor = primary ? Color.FromArgb(66, 144, 245) : Color.FromArgb(44, 44, 48),
-                ForeColor = Color.White,
+                BackColor = primary ? StudioVisual.Board : Color.FromArgb(42,48,58),
+                ForeColor = primary ? BackColor : Color.White,
                 UseVisualStyleBackColor = false,
                 TextAlign = ContentAlignment.MiddleCenter
             };

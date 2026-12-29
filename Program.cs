@@ -43,6 +43,11 @@ partial class Program
             // has no hot-path writes and also falls back to LocalAppData when the
             // copied EXE directory is not writable.
             CrashDiagnostics.Initialize();
+            if (ArrowTimeline.Enabled)
+            {
+                CrashDiagnostics.WriteLifecycleEvent("ARROW_TRACE", "local=debug/arrow-timeline.jsonl");
+                ArrowTimeline.Log("TRACE_START", extra: $"pid={Environment.ProcessId}");
+            }
 
 #if DEBUG
             DebugRuntime.Initialize();
@@ -62,6 +67,7 @@ partial class Program
             try
             {
                 var appSettings = _appSettingsManager.Load();
+                PerformanceBudget.Start(appSettings);
                 initialHotkeys = appSettings.Hotkeys?.Clone() ?? new HotkeyBindings();
                 initialHotkeys.Normalize();
                 _settingsToolbarHidden = appSettings.SettingsToolbarHidden;
@@ -130,8 +136,15 @@ partial class Program
                     _engineLines = new EngineLinesForm();
                     _settingsToolbar = new SettingsToolbarForm();
                     _ = _settingsToolbar.Handle;
+                    _ = _evalBar.Handle;
+                    _evalBar.TrackToolbar(_settingsToolbar);
                     _hotkeyController!.CreateRegisteredListener();
                     _analysisBoardForm = new AnalysisBoardForm();
+                    _analysisBoardForm.SetArrowAppearance(_settingsToolbar.ArrowStyle);
+                    _overlay.SetArrowAppearance(_settingsToolbar.ArrowStyle);
+                    _overlay.SetPixelAppearance(_settingsToolbar.PixelStyle);
+                    _evalBar.SetAppearance(_settingsToolbar.EvalStyle);
+                    _analysisBoardForm.SetEvaluationAppearance(_settingsToolbar.EvalStyle);
                     _gameAnalysisForm = new GameAnalysisForm();
                     _orientationPromptHost = new OrientationPromptHost();
                     _analysisBoardController = CreateAnalysisBoardController();
@@ -460,11 +473,11 @@ partial class Program
                         // exactly what the OS reported for the window.
                         if (_trackingLostWaitingForReacquire && _lostHwndCache != IntPtr.Zero)
                         {
-                            bool exists = WindowTracker.IsWindow(_lostHwndCache);
+                            bool exists = WindowTracker.IsWindow(_lostHwndCache) && !IsChessKitOwnedWindow(_lostHwndCache);
                             if (!exists)
                             {
                                 if (_diagLoggingEnabled)
-                                    LogDiag("WINTRACK", $"lost HWND 0x{_lostHwndCache.ToInt64():X} no longer exists - clearing cache, vision can re-acquire freely");
+                                    LogDiag("WINTRACK", $"lost HWND 0x{_lostHwndCache.ToInt64():X} no longer belongs to an external window - clearing cache, vision can re-acquire freely");
                                 _lostHwndCache = IntPtr.Zero;
                                 _trackingLostWaitingForReacquire = false;
                                 _lostAcquisitionCandidateSinceUtc = null;
@@ -509,13 +522,7 @@ partial class Program
                                         if (_diagLoggingEnabled)
                                             LogDiag("WINTRACK", $"window re-acquired (hwnd=0x{_lostHwndCache.ToInt64():X}, MINIMIZE_END fast path) - releasing analysis latch");
                                         _trackedHwnd = _lostHwndCache;
-                                        _lastWindowRect = fastRect;
-                                        // Project the board's screen position from
-                                        // the cached offset within the window. This
-                                        // is exactly where the board was before the
-                                        // minimize, so cached arrows can be redrawn
-                                        // there immediately.
-                                        _lastTrackedBox = ProjectTrackedBoardRect(fastRect, preferScaledProjection: WindowTracker.WindowSizeChanged(_lastWindowRect, fastRect));
+                                        var restoredBoard = RestoreTrackedGeometry(fastRect);
                                         _framesSinceWindowTrackVerify = int.MaxValue;
                                         _trackingLostWaitingForReacquire = false;
                                         _lostHwndCache = IntPtr.Zero;
@@ -532,15 +539,8 @@ partial class Program
                                         Interlocked.Increment(ref _arrowRenderToken);
                                         _showingMoves = false;
                                         ShowOverlaysForTrackedWindow();
-                                        // Position the toolbar on top of the
-                                        // restored window so it's visible
-                                        // immediately, not after vision runs.
-                                        if (_settingsToolbar != null)
-                                        {
-                                            _settingsToolbar.UpdateWindowPosition(new Rectangle(
-                                                fastRect.Left, fastRect.Top,
-                                                fastRect.Width, fastRect.Height));
-                                        }
+                                        _hasLastToolbarPosition = false;
+                                        UpdateTrackedSurfaceGeometry(restoredBoard);
                                         // Fall through - rest of the frame proceeds
                                         // with normal tracking.
                                     }
@@ -569,8 +569,7 @@ partial class Program
                                             if (_diagLoggingEnabled)
                                                 LogDiag("WINTRACK", $"window re-acquired (hwnd=0x{_lostHwndCache.ToInt64():X}, stable for 300ms+) - releasing analysis latch");
                                             _trackedHwnd = _lostHwndCache;
-                                            _lastWindowRect = recoveredRect;
-                                            _lastTrackedBox = ProjectTrackedBoardRect(recoveredRect, preferScaledProjection: WindowTracker.WindowSizeChanged(_lastWindowRect, recoveredRect));
+                                            var restoredBoard = RestoreTrackedGeometry(recoveredRect);
                                             // Force vision verify on next frame so the
                                             // board offset is freshly computed against
                                             // the restored window.
@@ -587,12 +586,8 @@ partial class Program
                                             Interlocked.Increment(ref _arrowRenderToken);
                                             _showingMoves = false;
                                             ShowOverlaysForTrackedWindow();
-                                            if (_settingsToolbar != null)
-                                            {
-                                                _settingsToolbar.UpdateWindowPosition(new Rectangle(
-                                                    recoveredRect.Left, recoveredRect.Top,
-                                                    recoveredRect.Width, recoveredRect.Height));
-                                            }
+                                            _hasLastToolbarPosition = false;
+                                            UpdateTrackedSurfaceGeometry(restoredBoard);
                                         }
                                     }
                                 }
@@ -640,6 +635,10 @@ partial class Program
                         }
 
                         // === Z-ORDER OBSTRUCTION CHECK ===
+                        // Translate before testing visibility so a small drag never
+                        // tests the old tile location against the moved window.
+                        if (GridActive && WindowTracker.TryGetWindowRect(_trackedHwnd, out var gridWindow))
+                            TranslateGridWithWindow(gridWindow);
                         // Browser is trackable (not iconic, visible per OS) but
                         // its chess board may be covered by another window.
                         // Without this check, our overlays would float on top
@@ -726,6 +725,12 @@ partial class Program
                             continue;
                         }
 
+                        bool leftPressed = MouseInput.IsMouseButtonDown(1);
+                        if (leftPressed || _boardLeftDown)
+                            ObserveBoardPointer(leftPressed, MouseInput.IsMouseButtonDown(2), Control.MousePosition);
+                        else if (_selectedSource != null && MouseInput.IsMouseButtonDown(2))
+                            _selectedSource = null;
+
                         // Phase 1: Board detection (full screen only when needed)
                         int boardScanInterval = DateTime.UtcNow < _fastBoardScanUntilUtc
                             ? _fastBoardFullScanInterval
@@ -752,7 +757,6 @@ partial class Program
                         bool windowTrackHandledFrame = false;
                         bool windowTrackVerifyDue = false;
                         bool forceFullWindowReacquire = false;
-                        bool mouseFocusVerifyDue = false;
                         if (_trackedHwnd != IntPtr.Zero)
                         {
                             if (!WindowTracker.IsTrackable(_trackedHwnd))
@@ -826,8 +830,6 @@ partial class Program
                                 {
                                     _scheduledVerifyUtc = DateTime.MinValue;
                                 }
-                                mouseFocusVerifyDue = ShouldScanForBoardNearMouse(winRect);
-
                                 if (windowUnstableNow)
                                 {
                                     var projected = ProjectTrackedBoardRect(winRect, preferScaledProjection: windowResizing0);
@@ -862,10 +864,22 @@ partial class Program
                                         projected.Width,
                                         projected.Height));
 
-                                    windowTrackHandledFrame = !windowResizing0 && !hardWindowLayoutJump;
-                                    windowTrackVerifyDue = windowResizing0 || hardWindowLayoutJump;
+                                    windowTrackHandledFrame = GridActive || (!windowResizing0 && !hardWindowLayoutJump);
+                                    windowTrackVerifyDue = !windowTrackHandledFrame;
                                 }
-                                else if (sizeChanged || periodicVerifyDue || _requestBoardRefresh || windowJustSettled || scheduledVerifyDue || mouseFocusVerifyDue)
+                                else if (TrackGridFocus(winRect, sizeChanged || windowJustSettled || scheduledVerifyDue))
+                                {
+                                    if (_trackedHwnd != IntPtr.Zero && _lastTrackedBox.HasValue)
+                                    {
+                                        _lastWindowRect = winRect;
+                                        _framesSinceWindowTrackVerify = 0;
+                                        _boardLostFrames = 0;
+                                        _requestBoardRefresh = false;
+                                        MaybeShowOverlaysOnHealthyTrack();
+                                    }
+                                    windowTrackHandledFrame = true;
+                                }
+                                else if (sizeChanged || periodicVerifyDue || _requestBoardRefresh || windowJustSettled || scheduledVerifyDue)
                                 {
                                     // Window resized, periodic re-verification
                                     // is due, an explicit refresh was requested,
@@ -959,7 +973,6 @@ partial class Program
                                 : recoverySearchCooldownElapsed);
                         bool shouldRunLocalBoardSearch =
                             !forceFullWindowReacquire &&
-                            !mouseFocusVerifyDue &&
                             !windowTrackHandledFrame &&
                             _lastTrackedBox.HasValue &&
                             (boardRefreshSearchAllowed ||
@@ -999,7 +1012,6 @@ partial class Program
                                 || (_boardLostFrames > _boardLostThreshold && recoverySearchCooldownElapsed)
                                 || (_frameCount % boardScanInterval == 0 && fullScanCooldownElapsed)
                                 || windowTrackVerifyDue
-                                || mouseFocusVerifyDue
                                 // Cached scan just failed. Trigger a recovery full
                                 // scan on the recovery timer so prolonged board
                                 // loss does not burn the network budget.
@@ -1010,19 +1022,17 @@ partial class Program
                         // cachedScanRan covers normal per-frame tracking.
                         if ((ScreenCapture.IsCaptureUnavailable || !windowTrackHandledFrame) && (needFullScan || cachedScanRan))
                         {
-                            Rect? boardRect = mouseFocusVerifyDue ? null : cachedScanResult;
+                            Rect? boardRect = cachedScanResult;
                             bool rejectedAlternateBoardCandidate = false;
                             bool fullScanRan = false;
                             bool boardSearchSkippedForBudget = cachedScanSkippedForBudget;
                             int? fullBoardDetectionMinInterval =
-                                (!trackedWindowHealthyForBoardScan || forceFullWindowReacquire || windowTrackVerifyDue || mouseFocusVerifyDue)
+                                (!trackedWindowHealthyForBoardScan || forceFullWindowReacquire || windowTrackVerifyDue)
                                     ? _boardDetectionAcquireMinIntervalMs
                                     : null;
 
                             if ((!boardRect.HasValue || ScreenCapture.IsCaptureUnavailable) && needFullScan)
                             {
-                                if (mouseFocusVerifyDue)
-                                    LogDiag("WINTRACK", "mouse focus verify forcing full board scan");
                                 fullScanRan = true;
                                 if (trackedWindowHealthyForBoardScan)
                                     _lastHealthyBoardVerifyUtc = boardScanNowUtc;
@@ -1035,7 +1045,7 @@ partial class Program
                                 boardRect = DetectExternalBoardInFullFrame(
                                     fullFrame,
                                     fullScreenBounds,
-                                    preferTrackedBoard: !mouseFocusVerifyDue,
+                                    preferTrackedBoard: _trackedHwnd != IntPtr.Zero,
                                     boardDetectionMinIntervalMs: fullBoardDetectionMinInterval);
                                 if (BoardVisionDetector.LastBoardDetectionWasThrottled)
                                     boardSearchSkippedForBudget = true;
@@ -1051,6 +1061,15 @@ partial class Program
                             {
                                 rejectedAlternateBoardCandidate = true;
                                 boardRect = null;
+                            }
+
+                            // A routine geometry verify may return the neighboring tile.
+                            // Only the pointer path can transfer ownership within a grid.
+                            if (GridActive && _lastTrackedBox is Rect current && _gridBoards.Contains(current) &&
+                                !ScreenCapture.IsCaptureUnavailable)
+                            {
+                                boardRect = current;
+                                boardSearchSkippedForBudget = false;
                             }
 
                             if (boardRect.HasValue &&
@@ -1547,9 +1566,8 @@ partial class Program
 
                         // Phase 2: FEN detection (optimized region capture)
                         phase2Start = _perfStopwatch.ElapsedMilliseconds;
-                        if (_lastTrackedBox.HasValue && !IsExternalBoardOutputSuspended())
+                        if (_lastTrackedBox is Rect trackedBox && !IsExternalBoardOutputSuspended())
                         {
-                            var trackedBox = _lastTrackedBox.Value;
                             bool forceStaleGateFenProbe = ShouldForceStaleExternalFenProbe("phase2-gate");
                             bool forceAnalysisHeartbeatFenProbe = !forceStaleGateFenProbe && ShouldForceExternalAnalysisFenHeartbeat("phase2-gate");
                             bool forceGateFenProbe = forceStaleGateFenProbe || forceAnalysisHeartbeatFenProbe;
@@ -1632,6 +1650,7 @@ partial class Program
 
                                 // === FPS DIAG: time the capture and convert sub-steps separately ===
                                 long capStartMs = _perfStopwatch.ElapsedMilliseconds;
+                                DateTime capturedAt = DateTime.UtcNow;
 
                                 // Capture ONLY the board region, directly as
                                 // an OpenCV Mat. This keeps the hot path out
@@ -1641,6 +1660,11 @@ partial class Program
                                 long matStartMs = _perfStopwatch.ElapsedMilliseconds;
                                 using var boardView = new Mat(regionFrame, new Rect(localBoardX, localBoardY, trackedBox.Width, trackedBox.Height));
                                 long matEndMs = _perfStopwatch.ElapsedMilliseconds;
+                                if (GridCropDisappeared(boardView, trackedBox))
+                                {
+                                    await Task.Delay(16, cts.Token);
+                                    continue;
+                                }
 
 #if DEBUG
                                 _fpsDiagP2CaptureSum += matStartMs - capStartMs;       // screen capture + direct Mat fill
@@ -1658,9 +1682,18 @@ partial class Program
 
                                     bool forceFullFenProbe = forceStaleGateFenProbe;
                                     bool forceFenDetectionProbe = forceGateFenProbe || ShouldForceStaleExternalFenProbe("heartbeat");
+                                    // A rejected move can leave unchanged pixels. Still compare
+                                    // the capture so a stale vision response cannot erase a move.
+                                    bool confirmationDue = _awaitingRawBoardConfirmation &&
+                                        Environment.TickCount64 >= _nextRawConfirmationProbeMs;
+                                    if (confirmationDue)
+                                    {
+                                        _nextRawConfirmationProbeMs = Environment.TickCount64 + 150;
+                                        forceFenDetectionProbe = true;
+                                    }
                                     if (forceFenDetectionProbe)
                                     {
-                                        shouldRunSquareDiff = false;
+                                        shouldRunSquareDiff = _awaitingRawBoardConfirmation;
                                         shouldRunFenDetection = true;
                                     }
 
@@ -1674,14 +1707,14 @@ partial class Program
                                     // === FPS DIAG: time the diff sub-step ===
                                     long diffStartMs = _perfStopwatch.ElapsedMilliseconds;
 
-                                    if (shouldRunSquareDiff && !string.IsNullOrEmpty(_currentFEN) && _lastConfirmedBoardDiffSnapshot != null)
+                                    if (shouldRunSquareDiff && !string.IsNullOrEmpty(_currentFEN))
                                     {
                                         try
                                         {
                                             string diffFen = _currentFEN;
                                             long diffCaptureGeneration = ScreenCapture.CaptureFailureGeneration;
                                             int diffRenderToken = Volatile.Read(ref _arrowRenderToken);
-                                            boardDiff = _detector.EstimateBoardDiffFromSnapshot(_lastConfirmedBoardDiffSnapshot, boardView);
+                                            boardDiff = CompareConfirmedBoardSnapshot(boardView);
                                             if (boardDiff != null)
                                                 _autoMoveBoardValidation.Observe(_trackedHwnd,
                                                     new Rectangle(trackedBox.X, trackedBox.Y, trackedBox.Width, trackedBox.Height),
@@ -1713,7 +1746,7 @@ partial class Program
                                                 else
                                                 {
                                                     LogStaleExternalArrowObservation("diff-change", boardDiff: boardDiff);
-                                                    ClearStaleExternalArrowsOnRawBoardChange(boardDiff.ChangedSquares);
+                                                    ClearStaleExternalArrowsOnRawBoardChange(boardDiff);
 
                                                     if (_latencyT0Utc == DateTime.MinValue)
                                                 {
@@ -1757,7 +1790,14 @@ partial class Program
 
                                         if (boardDiff != null && boardDiff.ChangedSquares == 0)
                                         {
-                                            if (ShouldForceStaleExternalFenProbe("diff-zero", boardDiff: boardDiff))
+                                            // This diff is relative to the confirmed snapshot, not
+                                            // the previous frame. A transient tint has gone away.
+                                            _pendingRawHideSinceUtc = DateTime.MinValue;
+                                            if (forceFenDetectionProbe)
+                                            {
+                                                shouldRunFenDetection = true;
+                                            }
+                                            else if (ShouldForceStaleExternalFenProbe("diff-zero", boardDiff: boardDiff))
                                             {
                                                 shouldRunFenDetection = true;
                                                 forceFullFenProbe = true;
@@ -1813,6 +1853,16 @@ partial class Program
                                             localBoardY - coordMargin,
                                             trackedBox.Width + coordMargin * 2,
                                             trackedBox.Height + coordMargin * 2);
+                                        // A vacated source and an unchanged model response disagree.
+                                        // Refresh the delta baseline only if the conflict persists.
+                                        if (_awaitingRawBoardConfirmation && _nextDisagreementResyncMs != 0 &&
+                                            Environment.TickCount64 >= _nextDisagreementResyncMs &&
+                                            boardDiff?.ChangedSquareDetails.Any(square => square.LostPieceDetail) == true)
+                                        {
+                                            forceFullFenProbe = true;
+                                            _nextDisagreementResyncMs = Environment.TickCount64 + 2000;
+                                            ArrowTimeline.Log("VISION_RESYNC", reason: "unchanged FEN with vacated source");
+                                        }
                                         var fen = _detector.ProcessBoard(
                                             regionFrame, fenUploadRect, false, forceFullFenProbe,
                                             recordBoardRectSample: true,
@@ -1879,14 +1929,12 @@ partial class Program
                                             {
                                                 bool recoveredSamePositionAfterRawChange =
                                                     !_currentFenIsAnalysisBoard &&
-                                                    _externalRawBoardChangeSettleUntilUtc != DateTime.MinValue;
-                                                bool rawChangeStillSettling =
-                                                    recoveredSamePositionAfterRawChange &&
-                                                    DateTime.UtcNow < _externalRawBoardChangeSettleUntilUtc;
-
-                                                if (rawChangeStillSettling &&
-                                                    boardDiff is not { ChangedSquares: 0 })
+                                                    (_awaitingRawBoardConfirmation || _externalRawBoardChangeSettleUntilUtc != DateTime.MinValue);
+                                                if (!TryReleaseSameBoardHold(capturedAt, boardDiff))
                                                 {
+                                                    ArrowTimeline.Log("ARROW_HOLD_SAME", fen: candidateFen,
+                                                        count: boardDiff?.ChangedSquares ?? -1,
+                                                        ms: (DateTime.UtcNow - capturedAt).TotalMilliseconds);
                                                     string diffText = boardDiff == null
                                                         ? "unknown"
                                                         : boardDiff.ChangedSquares.ToString(CultureInfo.InvariantCulture);
@@ -1920,14 +1968,6 @@ partial class Program
                                                     LogStaleExternalArrowObservation("fen-same", observedFen: candidateFen);
                                                     UpdateConfirmedBoardSnapshot(boardView);
                                                     ResetPendingFenCandidate();
-                                                    _externalRawBoardChangeSettleUntilUtc = DateTime.MinValue;
-                                                    // This frame proved the visible placement is still the
-                                                    // confirmed board. Rebase the diff snapshot above and
-                                                    // disarm the raw-change fuse before its per-frame check can
-                                                    // hide perfectly current arrows. Nonvisual FEN metadata
-                                                    // (castling order, counters, inferred turn) must not keep a
-                                                    // stale pixel baseline alive.
-                                                    _pendingRawHideSinceUtc = DateTime.MinValue;
                                                     _latencyT0Utc = DateTime.MinValue;
                                                     _latencyT0ChangedSquares = 0;
                                                     _kinglessReadStreak = 0; // same-as-confirmed read = plausible board present
@@ -1959,6 +1999,7 @@ partial class Program
                                             }
                                             else
                                             {
+                                                _unchangedReleaseFrameUtc = DateTime.MinValue;
                                                 // Board-gone evidence: consecutive kingless raw reads.
                                                 // One is noise; a streak flips the board-gone gates.
                                                 string rawPlacementForStreak = GetBoardPosition(fen);
@@ -2190,6 +2231,7 @@ partial class Program
                 }));
             }
             DebugRuntime.Shutdown();
+            ArrowTimeline.Shutdown();
             if (createdNew && _singleInstanceMutex != null)
             {
                 try { _singleInstanceMutex.ReleaseMutex(); } catch { }

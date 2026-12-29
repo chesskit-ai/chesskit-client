@@ -18,7 +18,7 @@ partial class Program
             _nextAnalysisAttemptUtc = candidate;
     }
 
-    private static volatile bool _cancelAbortInFlight = false;
+    private static TaskCompletionSource? _pendingEngineAbort;
     private static volatile bool _liveEngineSettingsInFlight = false;
     private static int _liveEngineSettingsGeneration = 0;
     private static int _arrowCountSettingsGeneration = 0;
@@ -26,6 +26,15 @@ partial class Program
     private static void CancelPendingAnalysis(string reason)
     {
         BumpAnalysisSessionVersion();
+        var engine = _stockfish;
+        // Publish the drain barrier before making the analysis slot available.
+        TaskCompletionSource? drain = null;
+        if (engine != null && (engine.IsAnalyzing || engine.IsInfiniteAnalysisRunning))
+        {
+            var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (Interlocked.CompareExchange(ref _pendingEngineAbort, pending, null) == null)
+                drain = pending;
+        }
         var workerCancellation = Interlocked.Exchange(ref _analysisCancellation, null);
         if (workerCancellation != null)
         {
@@ -36,18 +45,7 @@ partial class Program
         }
         _analysisInProgress = false;
         ResetAnalysisSchedulingState();
-        // Don't defer the next analysis. The defer was originally a 350ms
-        // wait to let the async abort complete - but it caused legitimate
-        // post-position-change analysis requests to be silently rejected,
-        // and TryQueueAnalysis(force:true) now handles the IsAnalyzing
-        // race directly via a retry. Deferring on top would just delay
-        // opponent-move analysis by several hundred ms for no benefit.
-
-        if (_stockfish != null && !_stockfish.IsAnalyzing && !_stockfish.IsInfiniteAnalysisRunning)
-        {
-            LogDiag("CANCEL", $"abort skipped (idle, reason={reason})");
-        }
-        else if (_stockfish != null && !_cancelAbortInFlight)
+        if (engine != null && drain != null)
         {
             // Debounce: only one abort task at a time. If we're already
             // waiting on a previous abort to complete (which takes ~50ms),
@@ -56,13 +54,12 @@ partial class Program
             // don't need a second abort to stop them. Sending multiple
             // "stop" commands in rapid succession can destabilize some
             // engine versions over many cycles.
-            _cancelAbortInFlight = true;
             LogDiag("CANCEL", $"abort spawn ({reason})");
             Task.Run(async () =>
             {
                 try
                 {
-                    await _stockfish.AbortCurrentAnalysisAsync();
+                    await engine.AbortCurrentAnalysisAsync();
                     Log($"[UCIEngine] Analysis abort requested ({reason})");
                 }
                 catch (Exception ex)
@@ -72,13 +69,30 @@ partial class Program
                 }
                 finally
                 {
-                    _cancelAbortInFlight = false;
+                    Interlocked.CompareExchange(ref _pendingEngineAbort, null, drain);
+                    drain.TrySetResult();
                 }
             });
         }
-        else if (_cancelAbortInFlight)
+        else if (Volatile.Read(ref _pendingEngineAbort) != null)
         {
             LogDiag("CANCEL", $"abort skipped (in-flight, reason={reason})");
+        }
+        else
+        {
+            LogDiag("CANCEL", $"abort skipped (idle, reason={reason})");
+        }
+    }
+
+    private static async Task WaitForEngineDrainAsync(UCIEngine engine, CancellationToken token)
+    {
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var barrier = Volatile.Read(ref _pendingEngineAbort)?.Task ?? engine.SearchDrained;
+            if (barrier.IsCompleted)
+                return;
+            await barrier.WaitAsync(token).ConfigureAwait(false);
         }
     }
 
@@ -268,6 +282,9 @@ partial class Program
             return false;
 
         int analysisRunId;
+        string queuedFen;
+        int queuedSession;
+        UCIEngine? queuedEngine;
         CancellationTokenSource analysisCancellation;
         bool lockTaken = false;
         try
@@ -295,6 +312,9 @@ partial class Program
             }
 
             lockTaken = true;
+
+            if (_awaitingRawBoardConfirmation && !_currentFenIsAnalysisBoard)
+                return false;
 
             if (!_continuousAnalysisEnabled || _analysisInProgress || string.IsNullOrEmpty(_currentFEN) || !_isTracking)
             {
@@ -397,70 +417,6 @@ partial class Program
                 return false;
             }
 
-            if (_cancelAbortInFlight)
-            {
-                // The previous position/window-change cancel is still draining
-                // Stockfish's output. Starting a new infinite search before
-                // that stop/isready handshake finishes lets old PV lines be
-                // parsed as if they belonged to the new FEN.
-                if (force)
-                {
-                    string retryFen = _currentFEN;
-                    bool retryPerspective = isBlackPerspective;
-                    int retrySessionVersion = GetAnalysisSessionVersion();
-                    Task.Run(async () =>
-                    {
-                        await Task.Delay(90);
-                        if (GetAnalysisSessionVersion() != retrySessionVersion) return;
-                        if (_trackingLostWaitingForReacquire) return;
-                        if (_currentFEN != retryFen) return;
-                        if (!_continuousAnalysisEnabled) return;
-                        TryQueueAnalysis(retryPerspective, force: true);
-                    });
-                }
-                LogDiag("ENGINE", "analysis queue skipped: cancel/abort in flight");
-                return false;
-            }
-            if (_stockfish != null && _stockfish.IsAnalyzing)
-            {
-                // Engine is still in _analyzing state - typically because a
-                // previous CancelPendingAnalysis fired an async abort that
-                // hasn't completed yet (~50-100ms). When the caller passed
-                // force:true, they explicitly asked for this to run; schedule
-                // a brief retry so the request isn't silently dropped.
-                if (force)
-                {
-                    string retryFen = _currentFEN;
-                    bool retryPerspective = isBlackPerspective;
-                    int retrySessionVersion = GetAnalysisSessionVersion();
-                    Task.Run(async () =>
-                    {
-                        await Task.Delay(80);
-                        // Skip the retry if any of these have changed since
-                        // we scheduled it. The session-version check
-                        // catches CancelPendingAnalysis (e.g. window
-                        // minimized between scheduling and now); the
-                        // _trackedHwnd check catches the case where the
-                        // board window went away entirely; the FEN
-                        // check catches a position move; the
-                        // continuous-analysis check catches a settings
-                        // toggle. Without these, a retry queued while
-                        // a fresh analysis was busy can fire AFTER the
-                        // window was minimized and re-show arrows on
-                        // top of whatever's behind the board - the
-                        // user-visible "vanish, reappear for 2s, vanish"
-                        // pattern.
-                        if (GetAnalysisSessionVersion() != retrySessionVersion) return;
-                        if (_trackingLostWaitingForReacquire) return;
-                        if (_currentFEN != retryFen) return;
-                        if (!_continuousAnalysisEnabled) return;
-                        TryQueueAnalysis(retryPerspective, force: true);
-                    });
-                }
-                LogDiag("ENGINE", "analysis queue skipped: engine is still analyzing");
-                return false;
-            }
-
             if (!force && _nextAnalysisAttemptUtc != DateTime.MinValue && DateTime.UtcNow < _nextAnalysisAttemptUtc)
             {
                 LogDiag("ENGINE", "analysis queue skipped: deferred next attempt window");
@@ -557,6 +513,9 @@ partial class Program
             _pendingTurnFlipBoard = "";
 
             _lastQueuedAnalysisKey = analysisKey;
+            queuedFen = _currentFEN;
+            queuedSession = GetAnalysisSessionVersion();
+            queuedEngine = _stockfish;
             _analysisInProgress = true;
             analysisRunId = Interlocked.Increment(ref _analysisRunId);
             analysisCancellation = new CancellationTokenSource();
@@ -570,7 +529,7 @@ partial class Program
                 Monitor.Exit(_analysisLock);
         }
 
-        AnalyzePosition(isBlackPerspective, analysisRunId, analysisCancellation);
+        AnalyzePosition(isBlackPerspective, analysisRunId, analysisCancellation, queuedFen, queuedSession, queuedEngine);
         return true;
     }
 
@@ -1027,6 +986,37 @@ partial class Program
         return true;
     }
 
+    // Promotion menus can look like four real pieces to the recognizer.
+    // Ignore only a picker over the pending promotion file, before consensus
+    // or repeat-count recovery gets a chance to publish it as a new board.
+    private static bool IsPromotionMenuFrame(string observedBoard, AutoMoveObservation pending)
+    {
+        string move = pending.Move;
+        if (move.Length != 5 || move[3] is not ('1' or '8') ||
+            move[0] is < 'a' or > 'h' || move[2] is < 'a' or > 'h')
+            return false;
+        string before = ExpandPlacement(GetBoardPosition(pending.Fen));
+        string after = ExpandPlacement(observedBoard);
+        if (before.Length != 64 || after.Length != 64) return false;
+        bool white = move[3] == '8';
+        int file = move[2] - 'a';
+        int destination = (white ? 0 : 56) + file;
+        int source = (white ? 8 : 48) + move[0] - 'a';
+        if (before[source] != (white ? 'P' : 'p')) return false;
+        int symbols = 0, added = 0;
+        for (int i = 0; i < 4; i++)
+        {
+            int square = destination + (white ? 8 : -8) * i;
+            int index = (white ? "QRBN" : "qrbn").IndexOf(after[square]);
+            if (index < 0) continue;
+            symbols |= 1 << index;
+            if (before[square] != after[square]) added++;
+        }
+        // A real promotion adds only one piece of the moving color. Permit
+        // one obscured picker icon, but never reject a normal promoted board.
+        return added >= 2 && System.Numerics.BitOperations.PopCount((uint)symbols) >= 3;
+    }
+
     private static string ConfirmFenObservation(string observedFen)
     {
         if (string.IsNullOrEmpty(observedFen) || observedFen == _currentFEN)
@@ -1049,6 +1039,14 @@ partial class Program
         {
             string currentBoard = GetBoardPosition(_currentFEN);
             string observedBoard = GetBoardPosition(observedFen);
+            if (_autoMoveController?.PendingObservation is { Move.Length: 5 } pending &&
+                pending.Window == _trackedHwnd && currentBoard == GetBoardPosition(pending.Fen) &&
+                IsPromotionMenuFrame(observedBoard, pending))
+            {
+                ResetPendingFenCandidate();
+                ArrowTimeline.Log("PROMOTION_MENU_HELD", extra: pending.Move);
+                return "";
+            }
             if (!string.IsNullOrWhiteSpace(currentBoard) &&
                 !string.IsNullOrWhiteSpace(observedBoard) &&
                 string.Equals(currentBoard, observedBoard, StringComparison.Ordinal))
@@ -2002,12 +2000,13 @@ partial class Program
         if (string.IsNullOrEmpty(boardPosition))
             return null;
 
-        for (int i = _recentConfirmedStates.Count - 1; i >= 0; i--)
+        lock (_recentConfirmedStates)
         {
-            ConfirmedPositionState state = _recentConfirmedStates[i];
-            if (state.BoardPosition == boardPosition && state.UserColor == _userColor)
+            for (int i = _recentConfirmedStates.Count - 1; i >= 0; i--)
             {
-                return state;
+                ConfirmedPositionState state = _recentConfirmedStates[i];
+                if (state.BoardPosition == boardPosition && state.UserColor == _userColor)
+                    return state;
             }
         }
 
@@ -2103,28 +2102,28 @@ partial class Program
         if (string.IsNullOrEmpty(boardPosition))
             return;
 
-        _recentConfirmedStates.RemoveAll(state =>
-            state.BoardPosition == boardPosition &&
-            state.UserColor == _userColor);
-
-        _recentConfirmedStates.Add(new ConfirmedPositionState
+        lock (_recentConfirmedStates)
         {
-            BoardPosition = boardPosition,
-            UserColor = _userColor,
-            SideToMove = _inferredSideToMove,
-            WaitingForOpponent = _waitingForOpponentMove,
-            ArrowSourceFen = _lastArrowSourceFEN
-        });
+            char color = _userColor;
+            _recentConfirmedStates.RemoveAll(state =>
+                state.BoardPosition == boardPosition && state.UserColor == color);
 
-        while (_recentConfirmedStates.Count > _recentConfirmedStateLimit)
-        {
-            _recentConfirmedStates.RemoveAt(0);
+            _recentConfirmedStates.Add(new ConfirmedPositionState
+            {
+                BoardPosition = boardPosition,
+                UserColor = color,
+                SideToMove = _inferredSideToMove,
+                WaitingForOpponent = _waitingForOpponentMove,
+                ArrowSourceFen = _lastArrowSourceFEN
+            });
+            if (_recentConfirmedStates.Count > _recentConfirmedStateLimit)
+                _recentConfirmedStates.RemoveAt(0);
         }
     }
 
     private static void ResetConfirmedStateTimeline()
     {
-        _recentConfirmedStates.Clear();
+        lock (_recentConfirmedStates) _recentConfirmedStates.Clear();
     }
 
     private static bool ShouldWaitForOpponentAtAnalysisStart()
@@ -2231,6 +2230,9 @@ partial class Program
 
     private static bool CanDisplayArrowsForCurrentState()
     {
+        if (_awaitingRawBoardConfirmation && !_currentFenIsAnalysisBoard)
+            return false;
+
         if (HasUnresolvedOrientationPromptForCurrentPosition())
             return false;
 
@@ -2349,6 +2351,11 @@ partial class Program
         }
     }
 
+    // Both the analysis worker and UI check this before accepting a result.
+    // Share only the immutable answer, never a mutable ChessBoard instance.
+    private sealed record TerminalProbe(string Fen, string Reason);
+    private static TerminalProbe? _lastTerminalProbe;
+
     private static bool IsTerminalExternalPosition(string fen, out string reason)
     {
         reason = "";
@@ -2359,9 +2366,19 @@ partial class Program
         try
         {
             string legalFen = ApplyInferredExternalTurnToFen(fen);
+            var last = Volatile.Read(ref _lastTerminalProbe);
+            if (last != null && last.Fen == legalFen)
+            {
+                reason = last.Reason;
+                return reason.Length != 0;
+            }
             ChessBoard board = ChessBoard.LoadFromFen(legalFen, AutoEndgameRules.All);
-            if (board.Moves(false, true).Any())
+            // We only need move existence, not a SAN string for every legal move.
+            if (board.Moves(false, false).Any())
+            {
+                Volatile.Write(ref _lastTerminalProbe, new TerminalProbe(legalFen, ""));
                 return false;
+            }
 
             char side = GetSideToMove(legalFen) ?? _inferredSideToMove;
             string sideName = side == 'b' ? "black" : "white";
@@ -2369,6 +2386,7 @@ partial class Program
                 ? "checkmate"
                 : "no legal moves";
             reason = $"{status}, {sideName} to move";
+            Volatile.Write(ref _lastTerminalProbe, new TerminalProbe(legalFen, reason));
             return true;
         }
         catch (Exception ex)
@@ -2384,6 +2402,7 @@ partial class Program
         {
             bool expectedPerspective = GetRequestedAnalysisPerspective(_currentFEN, _analysisIsBlackPerspective);
             return _continuousAnalysisEnabled &&
+                   (!_awaitingRawBoardConfirmation || _currentFenIsAnalysisBoard) &&
                    GetAnalysisSessionVersion() == analysisSessionVersion &&
                    expectedPerspective == isBlackPerspective &&
                    _currentFEN == capturedFEN;
@@ -2510,10 +2529,11 @@ partial class Program
         // The same observation is evaluated by several guards per frame and
         // across consecutive frames; the search result is deterministic for a
         // given (from, to, side, depth), so cache the last answer.
-        string cacheKey = $"{oldBoard}|{newBoard}|{expectedSide}|{maxPlies}";
-        if (string.Equals(_legalPathCacheKey, cacheKey, StringComparison.Ordinal))
+        string cacheKey = $"{oldFEN}|{newBoard}|{expectedSide}|{maxPlies}";
+        var cached = Volatile.Read(ref _legalPathCache);
+        if (cached != null && string.Equals(cached.Key, cacheKey, StringComparison.Ordinal))
         {
-            return _legalPathCacheResult;
+            return cached.Result;
         }
 
         if (TryDetermineVisualCastlingTransition(oldFEN, newFEN, expectedSide, out LegalTurnTransition? expectedCastle, out string expectedCastleReason))
@@ -2543,13 +2563,12 @@ partial class Program
         return CacheLegalPathResult(cacheKey, null);
     }
 
-    private static string _legalPathCacheKey = "";
-    private static LegalTurnTransition? _legalPathCacheResult;
+    private sealed record LegalPathCacheEntry(string Key, LegalTurnTransition? Result);
+    private static LegalPathCacheEntry? _legalPathCache;
 
     private static LegalTurnTransition? CacheLegalPathResult(string cacheKey, LegalTurnTransition? result)
     {
-        _legalPathCacheKey = cacheKey;
-        _legalPathCacheResult = result;
+        Volatile.Write(ref _legalPathCache, new LegalPathCacheEntry(cacheKey, result));
         return result;
     }
 

@@ -11,7 +11,7 @@ namespace ChessKit
         {
             bool isFreeEdition = BuildLimits.IsFreeEdition;
             Text = isFreeEdition ? "Chess Kit (Free Edition)" : "Chess Kit";
-            ShowIcon = false;
+            StudioVisual.Apply(this,StudioVisual.Review,IconRenderer.Paths.Info);
             ShowInTaskbar = true;
             TopMost = true;
             StartPosition = FormStartPosition.CenterScreen;
@@ -140,7 +140,7 @@ namespace ChessKit
             {
                 return
                     "Chess Kit terms\n\n" +
-                    "Chess Kit provides chessboard detection, engine analysis, an analysis board, game review, and related tools for studying chess positions and games.\n\n" +
+                    "Chess Kit provides chessboard detection, engine analysis, Studio, game review, and related tools for studying chess positions and games.\n\n" +
                     "You are responsible for following the rules of any chess website, tournament, server, workplace, or platform where you run this software. Do not use Chess Kit where assistance is prohibited.\n\n" +
                     "No warranty is provided. Computer vision can misread boards, engines can fail to start, and analysis can be wrong. Verify important positions yourself.";
             }
@@ -161,7 +161,7 @@ namespace ChessKit
         public UsageAnalyticsConsentForm()
         {
             Text = "Optional usage diagnostics";
-            ShowIcon = false;
+            StudioVisual.Apply(this,StudioVisual.Review,IconRenderer.Paths.Info);
             ShowInTaskbar = true;
             TopMost = true;
             StartPosition = FormStartPosition.CenterScreen;
@@ -300,7 +300,7 @@ namespace ChessKit
         public FreeWelcomeForm()
         {
             Text = BuildLimits.IsFreeEdition ? "Chess Kit (Free Edition) Welcome" : "Chess Kit Welcome";
-            ShowIcon = false;
+            StudioVisual.Apply(this,StudioVisual.Review,IconRenderer.Paths.Info);
             ShowInTaskbar = true;
             TopMost = true;
             StartPosition = FormStartPosition.CenterScreen;
@@ -453,10 +453,10 @@ namespace ChessKit
                         : "When a chessboard is visible in another app or browser, Chess Kit detects it and draws arrows directly over the board.\n\nThe toolbar can attach to the target window, follow it as it moves, and return to the top-center screen position when no chessboard is visible."),
                 ("Speed And Depth",
                     "Lower depth gives near-instant arrows. Higher depth lets the engine think longer and update the arrows as better lines arrive. The final slider stop is infinite analysis.\n\nThe toolbar menu lets you change depth, arrows/lines, threads, hash, engine, FPS display, key bindings, and taskbar behavior."),
-                ("Analysis Board",
+                ("Studio",
                     BuildLimits.IsFreeEdition
-                        ? "The built-in analysis board is for testing positions, loading PGN/FEN, engine matches, opening book checks, and game review.\n\nIn the Free Edition, live assistance on the analysis board uses the same metered move allowance as external boards: it pauses briefly and counts down once the limit is reached, then resumes."
-                        : "The built-in analysis board is for testing positions, loading PGN/FEN, engine matches, opening book checks, and game review.\n\nIt uses its own engine instance and can run separate analysis without depending on external board detection."),
+                        ? "In Studio you can play against the computer, explore variations, import PGN or FEN, run engine matches and review games.\n\nIn the Free Edition, live assistance in Studio uses the same metered move allowance as external boards: it pauses briefly and counts down once the limit is reached, then resumes."
+                        : "In Studio you can play against the computer, explore variations, import PGN or FEN, run engine matches and review games.\n\nIt uses its own engine instance and can run separate analysis without depending on external board detection."),
                 ("Game Review",
                     BuildLimits.IsFreeEdition
                         ? $"Game analysis is capped to {BuildLimits.GameAnalysisPlyLimit / 2} full moves in the Free Edition. You can still see the review layout, classifications, chart, and move table.\n\nAnnotated PGN export, match PGN export, and coach review are reserved for the paid version."
@@ -464,7 +464,7 @@ namespace ChessKit
                 ("Ready",
                     BuildLimits.IsFreeEdition
                         ? "Press F1 if the toolbar is hidden. Pick W, B, or W+B, then bring a chessboard into view.\n\nThe full version removes the Free Edition move caps and unlocks the restricted review/export features."
-                        : "Press F1 if the toolbar is hidden. Pick W, B, or W+B, then bring a chessboard into view.\n\nYou can open the analysis board from the toolbar whenever you want a controlled position or game-review workspace.")
+                        : "Press F1 if the toolbar is hidden. Pick W, B, or W+B, then bring a chessboard into view.\n\nYou can open Studio from the toolbar whenever you want a controlled position or game-review workspace.")
             };
 
             return pages.ToArray();
@@ -505,15 +505,15 @@ namespace ChessKit
 
         public static Button CreateButton(string text, bool primary)
         {
-            var button = new Button
+            var button = new AnalysisBoardForm.StudioButton
             {
                 Text = text,
                 Width = primary ? 190 : 150,
                 Height = ControlHeight(10.5f, 1, 18),
                 MinimumSize = new Size(120, ControlHeight(10.5f, 1, 18)),
                 FlatStyle = FlatStyle.Flat,
-                BackColor = primary ? Colors.Accent : Colors.Button,
-                ForeColor = Color.White,
+                BackColor = primary ? StudioVisual.Review : Colors.Button,
+                ForeColor = primary ? Colors.Window : Color.White,
                 Font = CreateFont(10.5f, semibold: true),
                 Margin = new Padding(8, 0, 0, 0),
                 UseVisualStyleBackColor = false

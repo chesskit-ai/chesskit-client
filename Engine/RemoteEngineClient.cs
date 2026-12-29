@@ -104,7 +104,7 @@ namespace ChessKit
         private readonly RemoteEngineSettings _settings;
         private readonly SemaphoreSlim _sendGate = new(1, 1);
         private ClientWebSocket? _ws;
-        private bool _disposed;
+        private volatile bool _disposed;
         private System.Threading.Timer? _keepAliveTimer;
         private int _warmupStarted;
         private long _lastActivityTicks;
@@ -118,6 +118,7 @@ namespace ChessKit
         }
 
         public string EngineName { get; }
+        internal (int Min,int Max,int Default)? PracticeRange { get; private set; }
         public string Endpoint => _settings.Endpoint;
 
         // Engine selections are now EXPLICIT about source. A remote selection
@@ -311,6 +312,7 @@ namespace ChessKit
                 var request = new RemoteEngineRequest
                 {
                     Type = "ping",
+                    Engine = EngineName,
                     RequestId = Guid.NewGuid().ToString("N")
                 };
 
@@ -322,6 +324,10 @@ namespace ChessKit
                     // that has not advertised it: an old broker would read
                     // the frame as the NEXT request and desync the protocol.
                     _serverSupportsStop = response.Message?.Contains("stop", StringComparison.OrdinalIgnoreCase) == true;
+                    PracticeRange = response.RequestId == request.RequestId && response.Engine == EngineName &&
+                        response.MinElo is int min && response.MaxElo is int max && min > 0 && max > min && max <= 10000 &&
+                        response.DefaultElo is int target && (target == 0 || target >= min && target <= max)
+                        ? (min, max, target) : null;
                 }
                 return response.Ok;
             }
@@ -380,7 +386,8 @@ namespace ChessKit
             int hashMb,
             bool fixedDepthOnly,
             CancellationToken cancellationToken,
-            Action<BestMoveResult>? updateHandler = null)
+            Action<BestMoveResult>? updateHandler = null,
+            int? uciElo = null)
         {
             int timeoutMs = BuildClientTimeoutMs(thinkTimeMs, depth);
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -392,6 +399,7 @@ namespace ChessKit
                 RequestId = Guid.NewGuid().ToString("N"),
                 Hwid = HardwareIdentity.GetHardwareId(),
                 Engine = EngineName,
+                UciElo = uciElo,
                 Fen = fen,
                 Depth = depth > 0 ? depth : null,
                 MoveTimeMs = Math.Max(0, thinkTimeMs),
@@ -435,6 +443,10 @@ namespace ChessKit
                         AnalysisFen = fen
                     };
                 }
+
+                if (uciElo.HasValue && (response.RequestId != request.RequestId || response.Engine != EngineName ||
+                    response.AppliedElo != uciElo || string.IsNullOrWhiteSpace(response.BestMove)))
+                    return new BestMoveResult { Success = false, AnalysisFen = fen, Error = "Cloud Elo was not confirmed." };
 
                 var result = ToBestMoveResult(response, fen, thinkTimeMs);
 
@@ -545,6 +557,7 @@ namespace ChessKit
                 Exception? lastFailure = null;
                 for (int attempt = 0; attempt < 2; attempt++)
                 {
+                    ObjectDisposedException.ThrowIf(_disposed,this);
                     try
                     {
                         ClientWebSocket ws = await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
@@ -607,10 +620,15 @@ namespace ChessKit
             CloseConnection();
             var ws = new ClientWebSocket();
             var dialWatch = Stopwatch.StartNew();
-            await ws.ConnectAsync(new Uri(_settings.Endpoint), cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await ws.ConnectAsync(new Uri(_settings.Endpoint), cancellationToken).ConfigureAwait(false);
+                _ws=ws;
+                ObjectDisposedException.ThrowIf(_disposed,this);
+            }
+            catch { ws.Dispose(); throw; }
             ArrowTimeline.Log("REMOTE_CONNECT", ms: dialWatch.Elapsed.TotalMilliseconds, extra: Endpoint);
-            _ws = ws;
-            return _ws;
+            return ws;
         }
 
         private void ScheduleBackgroundReconnect()
@@ -643,7 +661,7 @@ namespace ChessKit
         }
 
         private static bool IsConnectionFailure(Exception ex) =>
-            ex is IOException or SocketException or ObjectDisposedException or EndOfStreamException or InvalidDataException;
+            ex is IOException or SocketException or WebSocketException or ObjectDisposedException or EndOfStreamException or InvalidDataException;
 
         private void CloseConnection()
         {
@@ -659,7 +677,8 @@ namespace ChessKit
             try { _keepAliveTimer?.Dispose(); } catch { }
             _keepAliveTimer = null;
             CloseConnection();
-            _sendGate.Dispose();
+            // In-flight requests must still be able to release the gate on close.
+            // No WaitHandle was requested, so this is a managed semaphore only.
         }
 
         private void LogAnalysisTiming(RemoteEngineResponse response, long roundTripMs, int depth, int thinkTimeMs)
@@ -821,6 +840,7 @@ namespace ChessKit
             public string RequestId { get; init; } = "";
             public string? Hwid { get; init; }
             public string? Engine { get; init; }
+            public int? UciElo { get; init; }
             public string? Fen { get; init; }
             public int? Depth { get; init; }
             public int? MoveTimeMs { get; init; }
@@ -834,6 +854,11 @@ namespace ChessKit
         private sealed class RemoteEngineResponse
         {
             public bool Ok { get; init; }
+            public string? RequestId { get; init; }
+            public int? MinElo { get; init; }
+            public int? MaxElo { get; init; }
+            public int? DefaultElo { get; init; }
+            public int? AppliedElo { get; init; }
             public string? Error { get; init; }
             public string? ErrorCode { get; init; }
             public string? Message { get; init; }

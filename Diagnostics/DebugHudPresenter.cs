@@ -23,14 +23,19 @@ namespace ChessKit
 
         public bool IsEnabled => _debugHud is { IsEnabled: true };
 
+        private HudAppearance _style = new();
+
+        internal void Configure(HudAppearance style)
+        {
+            _style = style;
+            PositionDebugHud();
+        }
+
         public void SetEnabled(bool enabled)
         {
             _debugHud ??= new DebugHudForm();
+            if (enabled) PositionDebugHud();
             _debugHud.SetEnabled(enabled);
-            if (enabled)
-            {
-                PositionDebugHud();
-            }
         }
 
         public void UpdateMetrics(double fps, double fenPerSec, string captureMode,
@@ -64,26 +69,10 @@ namespace ChessKit
             PositionDebugHud();
         }
 
-        /// <summary>
-        /// Places the debug HUD just below the settings toolbar, or in the
-        /// top-left of the primary screen if the toolbar isn't visible yet.
-        /// Called whenever the HUD is enabled or whenever metrics tick (so the
-        /// HUD follows the toolbar if the toolbar moves).
-        /// </summary>
         private void PositionDebugHud()
         {
-            if (_debugHud == null) return;
-
-            System.Drawing.Point target = _getToolbarAnchor() ?? DefaultAnchor();
-
-            if (_debugHud.InvokeRequired)
-            {
-                _debugHud.BeginInvoke(new Action(() => _debugHud!.UpdatePosition(target)));
-            }
-            else
-            {
-                _debugHud.UpdatePosition(target);
-            }
+            if (_debugHud is not { IsDisposed: false } hud) return;
+            hud.Place(_style, _getToolbarAnchor() ?? DefaultAnchor());
         }
 
         private static Point DefaultAnchor()

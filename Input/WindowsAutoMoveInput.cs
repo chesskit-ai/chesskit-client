@@ -25,12 +25,59 @@ namespace ChessKit
             return FailureReason.Length == 0;
         }
 
-        public bool TryClick(AutoMoveObservation observation, Point point)
+        public bool TryMovePointer(AutoMoveObservation observation, Point point)
+        {
+            if (!IsReady(observation)) return false;
+            if (!TryBuildClickInputs(point, _platform.DesktopBounds, out var inputs))
+            {
+                FailureReason = "Pointer path leaves the desktop";
+                return false;
+            }
+            var result = _platform.Send([inputs[0]]);
+            if (result.Sent == 1) return true;
+            FailureReason = $"Pointer move failed (error {result.Error})";
+            return false;
+        }
+
+        public Point? FindPromotionChoice(AutoMoveObservation observation, Point destination)
+        {
+            if (!IsReady(observation) || _platform.PointRejection(destination, observation.Window) != null)
+                return null;
+            foreach (bool horizontal in new[] { false, true })
+            {
+                var strip = PromotionPicker.Bounds(observation.BoardBounds, destination, horizontal);
+                if (!observation.WindowBounds.Contains(strip) || !_platform.DesktopBounds.Contains(strip))
+                    continue;
+                using var image = ScreenCapture.CaptureRegionGdi(strip, out var captured);
+                if (captured != strip) continue;
+                var choice = PromotionPicker.Find(image, observation, destination, horizontal);
+                if (choice.HasValue) return choice;
+            }
+            return null;
+        }
+
+        public bool TryClick(AutoMoveObservation observation, Point point) =>
+            Click(observation, point, observation.BoardBounds);
+
+        public bool TryChoosePromotion(AutoMoveObservation observation, Point destination, Point point)
+        {
+            // Only a freshly re-identified picker can authorize a click above the board.
+            if (observation.Move.Length != 5 || FindPromotionChoice(observation, destination) != point ||
+                Math.Abs(CursorPosition.X - destination.X) > 24 || Math.Abs(CursorPosition.Y - destination.Y) > 24)
+            {
+                FailureReason = "Promotion menu or cursor changed";
+                return false;
+            }
+            return Click(observation, point, PromotionPicker.Bounds(observation.BoardBounds, destination,
+                horizontal: point.Y < observation.BoardBounds.Top));
+        }
+
+        private bool Click(AutoMoveObservation observation, Point point, Rectangle allowed)
         {
             FailureReason = "";
             RequiresManualRecovery = false;
             Rectangle desktop = _platform.DesktopBounds;
-            string? rejection = !observation.BoardBounds.Contains(point) ? "Click target is outside the board" :
+            string? rejection = !allowed.Contains(point) ? "Click target is outside the board or picker" :
                 !IsReady(observation) ? FailureReason :
                 _platform.PointRejection(point, observation.Window);
             if (rejection != null) return Fail(rejection);
