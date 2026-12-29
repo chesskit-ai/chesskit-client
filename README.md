@@ -24,7 +24,7 @@ Screen-vision board recognition · a click-through overlay · any UCI engine · 
 
 ChessKit watches a chessboard rendered in **any window on your screen** — a website, a stream, a PDF, a game client — recognizes the position with computer vision, and paints the best moves as arrows and an evaluation bar in a **transparent, click-through overlay** locked to the board, live, as you play. There is no browser extension, no integration, and no API into the host app: it reads the screen.
 
-Open **Studio** to explore variations, play against a computer, or review a game. The Windows package includes Stockfish 19, its source, and its license.
+Open **Studio** to explore variations, play against a computer, or review a game. The Windows package includes Stockfish 19 and its license. [Stockfish 19 source and matching network](https://chesskit.ai/downloads/Stockfish-19-source-universal.zip) are available separately.
 
 This repository is the **client**. The board-recognition model and the primary engine run as hosted services; the client authorizes against them with a **hardware-bound license** (your machine's hardware ID *is* the identity — there's no username/password account). Any local UCI engine can drive offline analysis with no connection at all.
 

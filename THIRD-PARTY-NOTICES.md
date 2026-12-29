@@ -17,14 +17,16 @@ texts are in the [`LICENSES/`](LICENSES) directory.
 - Obtained from the lichess project: <https://github.com/lichess-org/lila> (`public/piece/cburnett`).
 - **Corresponding source** (the preferred form for making modifications) is the
   original SVGs, included in this repository at
-  [`Assets/AnalysisBoardPieces/source/`](Assets/AnalysisBoardPieces/source).
+  [`Assets/AnalysisBoardPieces/source/`](https://github.com/chesskit-ai/chesskit-client/tree/v1.2.0/Assets/AnalysisBoardPieces/source).
 
 ### Studio fonts
 
-- Nunito: SIL Open Font License 1.1. See `Assets/Type/OFL.txt`.
+- Nunito: SIL Open Font License 1.1. See `LICENSES/Fonts/OFL.txt` in the
+  Windows ZIP (`Assets/Type/OFL.txt` in the source repository).
 - ChessKit Figurines: converted from the Lichess chess notation font. See
-  `Assets/Notation/notation-gpl.txt` for credit and terms (GPL 2 or later),
-  and `Assets/Notation/lichess-chess.sfd` for the editable source.
+  `LICENSES/Fonts/notation-gpl.txt` for credit and terms (GPL 2 or later),
+  and `LICENSES/Fonts/lichess-chess.sfd` for the editable source. Both files
+  are in `Assets/Notation/` in the source repository.
 
 ### Stockfish 19 (chess engine)
 
@@ -33,9 +35,10 @@ texts are in the [`LICENSES/`](LICENSES) directory.
 - Copyright: © the Stockfish developers (see the project's AUTHORS file).
 - License: **GNU General Public License, version 3 or later (GPL-3.0-or-later)** — see [`LICENSES/GPL-3.0.txt`](LICENSES/GPL-3.0.txt).
 - **Complete corresponding source** for this version is available at
-  <https://github.com/official-stockfish/Stockfish/tree/sf_19> (tag `sf_19`).
-  The Windows package includes upstream source, scripts, AUTHORS and Copying.txt
-  in `Stockfish-source/` alongside the original, unmodified executable in `engines/`.
+  <https://chesskit.ai/downloads/Stockfish-19-source-universal.zip> at no charge.
+  This separate archive includes the sources, build scripts, AUTHORS, Copying.txt
+  and the default NNUE network for the unmodified universal executable.
+  Upstream: <https://github.com/official-stockfish/Stockfish/tree/sf_19> (tag `sf_19`).
   **Written offer:** for at least three (3) years from the date you received
   this distribution, the identical complete corresponding source is available
   on request and at the URL above.
